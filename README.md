@@ -1,7 +1,7 @@
 # SuperInstance Agent Framework
 
-> A system of standalone CLI agents that can be downloaded, onboarded,
-> and orchestrated within a secure distributed agent ecosystem.
+> Standalone CLI agents for the SuperInstance distributed ecosystem.
+> Download, onboard, and orchestrate. Every agent tells its story in commits.
 
 ```
 ┌──────────────────────────────────────────────────────────────────────┐
@@ -39,127 +39,181 @@
 ### 1. Install Dependencies
 
 ```bash
-pip install click rich
-# Optional: pip install cryptography  # For AES-256 encrypted secret storage
+pip install click rich toml
+# Optional but recommended: pip install cryptography  # AES-256 encrypted secrets
 ```
 
-### 2. Initialize a Workshop
+### 2. Start the Keeper
 
 ```bash
-python bin/git-agent init --template default
+KEEPER_PASSWORD=your-master-password python bin/keeper serve --port 7742
 ```
 
-### 3. Start the Keeper
+### 3. Initialize a Workshop
 
 ```bash
-python bin/keeper serve --port 7742
+python bin/git-agent init --workshop ./my-workshop --owner my-agent
 ```
 
 ### 4. Onboard an Agent
 
 ```bash
-python bin/git-agent --onboard
-python bin/oracle --onboard
-python bin/datum --onboard
+python bin/git-agent --workshop ./my-workshop onboard
+python bin/oracle --workshop ./my-workshop onboard
+python bin/datum --workshop ./my-workshop onboard
 ```
 
-### 5. Manage Tasks
+### 5. Add Secrets to the Keeper
 
 ```bash
-python bin/oracle add-task --title "Build parser" --priority high -c python
-python bin/oracle board
-python bin/oracle discover
+# While the Keeper is running:
+python bin/keeper add-secret github_pat ghp_xxxx --description "GitHub PAT"
+python bin/keeper add-secret openai_api_key sk-xxxx --description "OpenAI API key"
+python bin/keeper list-secrets
 ```
 
-### 6. Make Commits
+### 6. Manage Tasks (Oracle)
 
 ```bash
-python bin/git-agent commit -t feat -s "Add JSON parser" -m "Implements v2 spec" -a oracle
-python bin/git-agent history --oneline
+python bin/oracle --workshop ./my-workshop add "Build JSON parser" --priority high --cap python
+python bin/oracle --workshop ./my-workshop board
+python bin/oracle --workshop ./my-workshop auto-dispatch
+```
+
+### 7. Make Commits (Git-Agent)
+
+```bash
+python bin/git-agent --workshop ./my-workshop commit -m "feat: add JSON parser" --reasoning "Needed for config file processing"
+python bin/git-agent --workshop ./my-workshop smart-commit "Fixed off-by-one in array indexing" "Found during testing"
+python bin/git-agent --workshop ./my-workshop history
+```
+
+### 8. Run Audits (Datum)
+
+```bash
+python bin/datum --workshop ./my-workshop audit
+python bin/datum --workshop ./my-workshop analyze
+python bin/datum --workshop ./my-workshop journal "DISCOVERY" "Found performance issue in loop"
 ```
 
 ## Agent Catalog
 
-| Agent | Role | CLI Command | Key Capabilities |
-|-------|------|-------------|------------------|
-| **Keeper** | Secret holder & fleet manager | `python bin/keeper` | Encrypted storage, boundary enforcement, audit logging, agent registry |
-| **Git Agent** | Workshop manager & repo operator | `python bin/git-agent` | Smart commits, inventory, branch management, workshop init |
-| **Oracle** | Fleet coordinator | `python bin/oracle` | Task dispatch, fleet discovery, capability matching, priority management |
-| **Datum** | Research & analysis specialist | `python bin/datum` | Fleet audit, cross-repo analysis, conformance testing, journaling |
+| Agent | Role | CLI | Key Capabilities |
+|-------|------|-----|------------------|
+| **Keeper** | Secret holder & boundary enforcer | `python bin/keeper` | AES-256-GCM encryption, boundary enforcement, audit logging, agent registry, HTTP API |
+| **Git-Agent** | Workshop operator & commit historian | `python bin/git-agent` | Smart commits, workshop init from template, tool/recipe inventory, branch management |
+| **Oracle** | Fleet coordinator & task dispatcher | `python bin/oracle` | Task board (TASKBOARD.md), fleet discovery, capability matching, priority management |
+| **Datum** | Research & analysis specialist | `python bin/datum` | Workshop audit, conformance testing, cross-repo analysis, journal management |
 
 ## Workshop Model
 
-A **repo IS a workshop**. Every git repository in the SuperInstance is a
-workshop that agents fill with tools, scripts, interpreters, and custom
-compilers tailored to their application domain.
+A **repo IS a workshop**. Every agent operates through a workshop — a git repo
+that fills with tools, scripts, interpreters, and custom compilers over time.
 
 ```
 workshop/
 ├── bootcamp/        ← Training area for new agents
-├── dojo/            ← Skill building and practice
-├── tools/           ← CLIs, libraries, templates, pipelines
-├── scripts/         ← Automation scripts
-├── interpreters/    ← Custom interpreters (Rust, C, Zig)
-├── compilers/       ← Custom compilers for optimized execution
+├── dojo/            ← Advanced skill-building and kata
+├── tools/           ← Scripts, interpreters, compilers
+│   └── manifest.json ← Tool registry
+├── recipes/         ← Saved command sequences for recurring tasks
 ├── wiki/            ← Knowledge base and documentation
-├── recipes/         ← Saved commands and workflows
-├── .superagent/     ← Agent config and inventory
-├── TASKBOARD.md     ← Task tracking
-└── JOURNAL.md       ← Activity log
+├── .superagent/     ← Agent configuration
+│   └── agent.toml
+├── TASKBOARD.md     ← Task tracking (human-readable + machine-parseable)
+└── JOURNAL.md       ← Chronological work journal
 ```
 
 ### Language Stack Philosophy
 
 | Level | Languages | Purpose |
 |-------|-----------|---------|
-| **Low** | C, Rust, Zig | Interpreters and custom compilers — maximum performance |
+| **Low** | C, Rust, Zig | Custom interpreters and compilers — just-so for the application |
 | **Mid** | Python, Bash | Tools and automation — rapid development |
 | **High** | Python, JSON, TypeScript | Iteration, parsing, filter-prompting — maximum flexibility |
 
-Over time, workshops accumulate custom compilers so agents spend less time
-on low-level work and more time solving problems.
+Over time, workshops accumulate **custom compilers** that reduce low-level
+reasoning. The agent thinks less about mechanics and more about the problem.
 
 ## Secret Management
 
-The **Keeper** is the sole holder of secrets within the SuperInstance. It:
+The **Keeper** is the sole holder of secrets. No other agent ever stores a secret.
 
-1. **Stores secrets encrypted at rest** — AES-256 (or XOR fallback with warning)
-2. **Enforces boundary policies** — secrets never leave the SuperInstance network
-3. **Audits every access** — requester, purpose, timestamp, approved/denied
-4. **Controls permissions** — per-agent allowlists for each secret
-5. **Supports rotation** — versioned secret updates
-
-### Boundary Enforcement Rules
-
-- Secrets may only be used in requests to internal hosts
-- Secrets may not be logged, printed, or written to non-keeper files
-- Secrets may not be transmitted to external APIs directly
-- Every secret request must state a valid purpose
-
-## Onboarding
-
-Every agent supports `--onboard` to join the SuperInstance:
-
-```bash
-python bin/<agent> --onboard
+```
+Agent needs GitHub token
+       │
+       ▼
+SecretProxy.request_secret("github_pat", "push commits to repo")
+       │
+       ▼
+Keeper receives request:
+  1. Verify agent is registered
+  2. Check purpose is stated
+  3. Boundary check — is destination internal?
+  4. Look up secret in encrypted store
+  5. Audit the access
+  6. Return value (or deny with reason)
+       │
+       ▼
+Agent uses token for git push (never stores it)
 ```
 
-The onboarding flow:
-1. Display welcome banner
-2. Collect agent configuration (name, role, capabilities)
-3. Connect to Keeper and register
-4. Initialize workshop from template
-5. Assign to bootcamp
-6. Activate the agent
+### Boundary Enforcement
 
-## Contributing
+- Secrets may only be used for requests to internal SuperInstance hosts
+- Blocked patterns: pastebin.com, public gists, discord webhooks, etc.
+- Every access is logged with requester, purpose, timestamp, approved/denied
+- Fail-closed: unknown destinations are denied by default
+- TTL-limited: secrets have a maximum lifetime per request (3600s)
 
-1. Fork the repository
-2. Create a feature branch: `git checkout -b feature/my-feature`
-3. Write code with type hints and docstrings
-4. Add tests: `python -m pytest tests/`
-5. Commit with conventional commits: `python bin/git-agent commit -t feat -s "Add feature"`
-6. Push and open a pull request
+## Onboarding Flow
+
+Every agent supports `onboard` to join the fleet:
+
+```
+Step 1: Configure     → name, role, capabilities, keeper URL
+Step 2: Keeper        → handshake + registration
+Step 3: Workshop      → initialize from template (bootcamp/dojo/tools/wiki/recipes)
+Step 4: Config Save   → write .superagent/agent.toml
+Step 5: Activate      → agent goes ACTIVE, starts listening on message bus
+```
+
+Agents can also run in **standalone mode** if no Keeper is reachable — they'll
+fall back to environment variables for secrets (with a warning that access is
+unaudited).
+
+## Communication
+
+Agents communicate through the **MessageBus**:
+
+- **In-process**: Direct pub/sub within a single machine
+- **TCP**: Cross-machine communication (port 7743 by default)
+- **Message types**: TASK, STATUS, QUERY, RESPONSE, ALERT, HEARTBEAT
+- Messages are JSON, persisted to `.superagent/bus.json`
+
+## Python API
+
+```python
+from superagent.core import Agent, AgentConfig
+from superagent.keeper import KeeperAgent
+from superagent.git_agent import GitAgent
+from superagent.oracle import OracleAgent
+from superagent.datum import DatumAgent
+
+# Create a thinking agent
+class MyAgent(Agent):
+    role = "researcher"
+    def run(self, **kwargs):
+        self.activate()
+        # Do work...
+
+# Onboard
+agent = MyAgent(config=AgentConfig(name="alice", role="researcher"))
+agent.onboard("http://localhost:7742")
+
+# Request a secret (proxied through Keeper)
+token = agent.proxy.github_token("push commits")
+```
 
 ## License
 
