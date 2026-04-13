@@ -1,0 +1,229 @@
+#!/usr/bin/env python3
+"""
+Datum Agent CLI Entry Point
+============================
+
+Usage:
+    python bin/datum audit            Run a fleet audit
+    python bin/datum analyze          Analyze a workshop
+    python bin/datum journal          Manage the agent journal
+    python bin/datum report           Generate reports
+    python bin/datum --onboard        Run the onboarding flow
+    python bin/datum --config PATH    Use a specific config file
+    python bin/datum --verbose        Enable verbose logging
+"""
+
+import sys
+import os
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+try:
+    import click
+except ImportError:
+    print("Error: 'click' is required. Install with: pip install click", file=sys.stderr)
+    sys.exit(1)
+
+from superagent.core import AgentConfig, setup_logging, get_logger
+from superagent.datum import DatumAgent
+from superagent.tui import TUI, show_banner, LogViewer
+
+
+@click.group()
+@click.option("--config", "-c", "config_path", default=None, help="Path to config file")
+@click.option("--keeper", "-k", "keeper_url", default=None, help="Keeper URL")
+@click.option("--verbose", "-v", is_flag=True, help="Enable verbose logging")
+@click.pass_context
+def cli(ctx, config_path, keeper_url, verbose):
+    """SuperInstance Datum Agent — Research, analysis, and audit specialist."""
+    ctx.ensure_object(dict)
+    ctx.obj["config_path"] = config_path
+    ctx.obj["keeper_url"] = keeper_url
+    ctx.obj["verbose"] = verbose
+
+
+def _make_config(ctx) -> AgentConfig:
+    config_path = ctx.obj.get("config_path")
+    if config_path:
+        try:
+            config = AgentConfig.from_toml(config_path)
+        except Exception:
+            config = AgentConfig.from_dict({"agent": {"name": "datum"}})
+    else:
+        config = AgentConfig.from_dict({"agent": {"name": "datum"}})
+
+    if ctx.obj.get("keeper_url"):
+        config.keeper_url = ctx.obj["keeper_url"]
+
+    return config
+
+
+def _setup_logging(ctx):
+    level = "DEBUG" if ctx.obj.get("verbose") else "INFO"
+    setup_logging(level=level, agent_name="datum")
+
+
+def _make_agent(ctx) -> DatumAgent:
+    _setup_logging(ctx)
+    config = _make_config(ctx)
+    agent = DatumAgent(config)
+    agent.initialize()
+    return agent
+
+
+@cli.command()
+@click.option("--type", "-t", "audit_type",
+              type=click.Choice(["fleet", "conformance"]),
+              default="fleet", help="Type of audit to run")
+@click.pass_context
+def audit(ctx, audit_type):
+    """Run an audit on the fleet or workshop."""
+    agent = _make_agent(ctx)
+    tui = TUI()
+
+    if audit_type == "fleet":
+        report = agent.audit_fleet()
+    else:
+        report = agent.audit_conformance()
+
+    tui.print_panel(
+        f"Audit: {report.title}",
+        report.to_markdown(),
+        style="cyan",
+    )
+
+    smry = report.summary()
+    tui.print_info(f"Total findings: {smry['total_findings']}")
+    for sev, count in smry.get("by_severity", {}).items():
+        tui.print(f"  {sev}: {count}")
+
+
+@cli.command()
+@click.option("--path", "-p", default=None, help="Path to analyze (default: workshop)")
+@click.pass_context
+def analyze(ctx, path):
+    """Analyze a workshop profile."""
+    agent = _make_agent(ctx)
+    tui = TUI()
+
+    profile = agent.analyze_workshop(path)
+    content = (
+        f"[bold]Name:[/] {profile.get('name', 'N/A')}\n"
+        f"[bold]Path:[/] {profile.get('path', 'N/A')}\n"
+        f"[bold]Files:[/] {profile.get('total_files', 0)}\n"
+        f"[bold]Directories:[/] {profile.get('total_dirs', 0)}\n"
+        f"[bold]Languages:[/] {', '.join(profile.get('languages_used', [])) or 'none'}\n"
+        f"[bold]Commits:[/] {profile.get('commit_count', 0)}\n"
+        f"[bold]Tools:[/] {profile.get('tool_count', 0)}\n"
+        f"[bold]Scripts:[/] {profile.get('script_count', 0)}\n"
+        f"[bold]Interpreters:[/] {profile.get('interpreter_count', 0)}\n"
+        f"\n[bold]Sections:[/]\n"
+        f"  Bootcamp: {'✓' if profile.get('has_bootcamp') else '✗'}\n"
+        f"  Dojo: {'✓' if profile.get('has_dojo') else '✗'}\n"
+        f"  Tools: {'✓' if profile.get('has_tools') else '✗'}\n"
+        f"  Wiki: {'✓' if profile.get('has_wiki') else '✗'}\n"
+        f"  Recipes: {'✓' if profile.get('has_recipes') else '✗'}\n"
+    )
+    tui.print_panel("Workshop Analysis", content)
+
+
+@cli.group()
+def journal():
+    """Manage the agent journal."""
+    pass
+
+
+@journal.command("add")
+@click.option("--category", "-c", required=True, help="Entry category")
+@click.option("--content", "-m", required=True, help="Entry content")
+@click.option("--agent", "-a", default=None, help="Agent name")
+@click.option("--tag", "-t", multiple=True, help="Tags")
+@click.pass_context
+def journal_add(ctx, category, content, agent, tag):
+    """Add a journal entry."""
+    _setup_logging(ctx)
+    config = _make_config(ctx)
+    d = DatumAgent(config)
+    d.initialize()
+
+    result = d.journal_entry(category=category, content=content, agent=agent, tags=list(tag))
+    if result.get("status") == "recorded":
+        TUI().print_success("Journal entry recorded")
+    else:
+        TUI().print_error(result.get("error", "Failed"))
+
+
+@journal.command("search")
+@click.argument("query")
+@click.option("--agent", "-a", default=None, help="Filter by agent")
+@click.pass_context
+def journal_search(ctx, query, agent):
+    """Search the journal."""
+    _setup_logging(ctx)
+    config = _make_config(ctx)
+    d = DatumAgent(config)
+    d.initialize()
+
+    tui = TUI()
+    viewer = LogViewer(tui)
+    entries = d.journal_search(query, agent)
+    viewer.show_journal(entries)
+
+
+@journal.command("recent")
+@click.option("--limit", "-n", default=10, help="Number of entries")
+@click.pass_context
+def journal_recent(ctx, limit):
+    """Show recent journal entries."""
+    _setup_logging(ctx)
+    config = _make_config(ctx)
+    d = DatumAgent(config)
+    d.initialize()
+
+    tui = TUI()
+    viewer = LogViewer(tui)
+    entries = d.journal_recent(limit)
+    viewer.show_journal(entries)
+
+
+@cli.command()
+@click.option("--type", "-t", "report_type",
+              type=click.Choice(["fleet", "conformance", "workshop"]),
+              default="fleet", help="Report type")
+@click.option("--output", "-o", default=None, help="Output file path")
+@click.pass_context
+def report(ctx, report_type, output):
+    """Generate a report."""
+    agent = _make_agent(ctx)
+    tui = TUI()
+
+    markdown = agent.generate_report(report_type)
+
+    if output:
+        Path(output).write_text(markdown, encoding="utf-8")
+        tui.print_success(f"Report saved to {output}")
+    else:
+        tui.print_panel(f"Report: {report_type}", markdown, style="cyan")
+
+
+@cli.command()
+@click.option("--non-interactive", is_flag=True, help="Skip interactive prompts")
+@click.pass_context
+def onboard(ctx, non_interactive):
+    """Run the onboarding flow for Datum."""
+    _setup_logging(ctx)
+    config = _make_config(ctx)
+    config.name = config.name or "datum"
+    config.role = "analyst"
+    config.capabilities = ["audit", "analyze", "journal", "report", "cross-repo"]
+
+    agent = DatumAgent(config)
+    agent.initialize()
+
+    from superagent.onboard import OnboardingFlow
+    flow = OnboardingFlow(agent)
+    flow.run(interactive=not non_interactive)
+
+
+if __name__ == "__main__":
+    cli()

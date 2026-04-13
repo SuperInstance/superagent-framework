@@ -1,0 +1,191 @@
+#!/usr/bin/env python3
+"""
+Oracle Agent CLI Entry Point
+=============================
+
+Usage:
+    python bin/oracle board            Show the task board
+    python bin/oracle dispatch         Dispatch a task to an agent
+    python bin/oracle discover         Discover agents in the fleet
+    python bin/oracle status           Show oracle status
+    python bin/oracle add-task         Add a new task
+    python bin/oracle --onboard        Run the onboarding flow
+    python bin/oracle --config PATH    Use a specific config file
+    python bin/oracle --verbose        Enable verbose logging
+"""
+
+import sys
+import os
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+try:
+    import click
+except ImportError:
+    print("Error: 'click' is required. Install with: pip install click", file=sys.stderr)
+    sys.exit(1)
+
+from superagent.core import AgentConfig, setup_logging, get_logger
+from superagent.oracle import OracleAgent, Priority, TaskStatus
+from superagent.tui import TUI, show_banner, TaskBoardViewer
+
+
+@click.group()
+@click.option("--config", "-c", "config_path", default=None, help="Path to config file")
+@click.option("--keeper", "-k", "keeper_url", default=None, help="Keeper URL")
+@click.option("--verbose", "-v", is_flag=True, help="Enable verbose logging")
+@click.pass_context
+def cli(ctx, config_path, keeper_url, verbose):
+    """SuperInstance Oracle Agent — Fleet coordination and task dispatch."""
+    ctx.ensure_object(dict)
+    ctx.obj["config_path"] = config_path
+    ctx.obj["keeper_url"] = keeper_url
+    ctx.obj["verbose"] = verbose
+
+
+def _make_config(ctx) -> AgentConfig:
+    config_path = ctx.obj.get("config_path")
+    if config_path:
+        try:
+            config = AgentConfig.from_toml(config_path)
+        except Exception:
+            config = AgentConfig.from_dict({"agent": {"name": "oracle"}})
+    else:
+        config = AgentConfig.from_dict({"agent": {"name": "oracle"}})
+
+    if ctx.obj.get("keeper_url"):
+        config.keeper_url = ctx.obj["keeper_url"]
+
+    return config
+
+
+def _setup_logging(ctx):
+    level = "DEBUG" if ctx.obj.get("verbose") else "INFO"
+    setup_logging(level=level, agent_name="oracle")
+
+
+def _make_agent(ctx) -> OracleAgent:
+    _setup_logging(ctx)
+    config = _make_config(ctx)
+    agent = OracleAgent(config)
+    agent.initialize()
+    return agent
+
+
+@cli.command()
+@click.pass_context
+def board(ctx):
+    """Show the current task board."""
+    agent = _make_agent(ctx)
+    tui = TUI()
+    viewer = TaskBoardViewer(tui)
+
+    board_data = agent.show_board()
+    viewer.show_summary(board_data)
+    viewer.show_board(board_data.get("tasks", []))
+
+
+@cli.command()
+@click.argument("task_id")
+@click.option("--agent", "-a", "agent_name", default=None, help="Target agent name")
+@click.pass_context
+def dispatch(ctx, task_id, agent_name):
+    """Dispatch a task to an agent."""
+    agent = _make_agent(ctx)
+    tui = TUI()
+
+    result = agent.dispatch(task_id, agent_name)
+    if result.get("status") == "dispatched":
+        tui.print_success(f"Task {task_id} dispatched to {result.get('assignee')}")
+    else:
+        tui.print_error(f"Dispatch failed: {result.get('error', 'unknown')}")
+
+
+@cli.command()
+@click.pass_context
+def discover(ctx):
+    """Discover agents in the fleet."""
+    agent = _make_agent(ctx)
+    tui = TUI()
+
+    result = agent.discover()
+    agents = result.get("agents", [])
+
+    if not agents:
+        tui.print_info("No agents discovered.")
+        return
+
+    rows = []
+    for a in agents:
+        rows.append([a["name"], a["role"], a["state"], ", ".join(a.get("capabilities", []))])
+    tui.print_table("Discovered Agents", ["Name", "Role", "State", "Capabilities"], rows)
+
+
+@cli.command()
+@click.pass_context
+def status(ctx):
+    """Show oracle status."""
+    agent = _make_agent(ctx)
+    tui = TUI()
+
+    result = agent.status()
+    content = (
+        f"[bold]Name:[/] {result['name']}\n"
+        f"[bold]State:[/] {result['state']}\n"
+        f"[bold]Dispatch Count:[/] {result['dispatch_count']}\n"
+        f"[bold]Board Path:[/] {result.get('board_path', 'N/A')}\n"
+        f"[bold]Fleet Size:[/] {result['fleet_size']}\n"
+    )
+    tui.print_panel("Oracle Status", content)
+
+
+@cli.command()
+@click.option("--title", "-t", required=True, help="Task title")
+@click.option("--description", "-d", default="", help="Task description")
+@click.option("--priority", "-p", default="medium",
+              type=click.Choice(["critical", "high", "medium", "low", "backlog"]),
+              help="Task priority")
+@click.option("--capabilities", "-c", multiple=True, help="Required agent capabilities")
+@click.option("--requested-by", "-r", default="cli", help="Who requested this task")
+@click.pass_context
+def add_task(ctx, title, description, priority, capabilities, requested_by):
+    """Add a new task to the board."""
+    agent = _make_agent(ctx)
+    tui = TUI()
+
+    result = agent.add_task(
+        title=title,
+        description=description,
+        priority=priority,
+        requested_by=requested_by,
+        capabilities=list(capabilities) if capabilities else None,
+    )
+
+    if result.get("status") == "created":
+        task = result["task"]
+        tui.print_success(f"Task {task['id']} created: {title}")
+    else:
+        tui.print_error(f"Failed: {result.get('error', 'unknown')}")
+
+
+@cli.command()
+@click.option("--non-interactive", is_flag=True, help="Skip interactive prompts")
+@click.pass_context
+def onboard(ctx, non_interactive):
+    """Run the onboarding flow for the Oracle."""
+    _setup_logging(ctx)
+    config = _make_config(ctx)
+    config.name = config.name or "oracle"
+    config.role = "fleet-coordinator"
+    config.capabilities = ["coordination", "dispatch", "discovery", "task-management"]
+
+    agent = OracleAgent(config)
+    agent.initialize()
+
+    from superagent.onboard import OnboardingFlow
+    flow = OnboardingFlow(agent)
+    flow.run(interactive=not non_interactive)
+
+
+if __name__ == "__main__":
+    cli()

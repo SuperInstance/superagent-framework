@@ -1,0 +1,24 @@
+# SuperInstance Agent Framework — Default Configuration
+
+[keeper]
+host = "localhost"
+port = 7742
+secret_store = "~/.superagent/secrets.enc"
+
+[agent]
+name = ""
+role = ""
+keeper_url = "http://localhost:7742"
+
+[workshop]
+path = "./workshop"
+template = "default"
+
+[logging]
+level = "INFO"
+format = "structured"
+
+[bus]
+type = "inproc"
+persist = true
+persist_path = "~/.superagent/bus.log"

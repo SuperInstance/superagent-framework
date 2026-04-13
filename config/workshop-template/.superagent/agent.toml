@@ -1,0 +1,15 @@
+# Agent Configuration
+# This file is auto-managed by the SuperInstance framework.
+# Edit with caution.
+
+[agent]
+name = ""
+role = ""
+instance_id = ""
+state = "ONBOARDED"
+
+[workshop]
+path = "../"
+
+[keeper]
+url = "http://localhost:7742"
