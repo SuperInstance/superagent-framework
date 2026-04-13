@@ -1,256 +1,185 @@
 #!/usr/bin/env python3
 """
-Git Agent CLI Entry Point
-==========================
+git-agent — Git Agent CLI
+
+The GitAgent operates the workshop repository. It makes commits that tell
+a story, manages the tool/recipe inventory, and persists the agent's work.
 
 Usage:
-    python bin/git-agent init             Initialize a new workshop
-    python bin/git-agent commit           Make a smart commit
-    python bin/git-agent status           Show workshop status
-    python bin/git-agent inventory        Show workshop inventory
-    python bin/git-agent history          Show commit history
-    python bin/git-agent branch           List or create branches
-    python bin/git-agent scan             Scan for new items
-    python bin/git-agent --onboard        Run the onboarding flow
-    python bin/git-agent --config PATH    Use a specific config file
-    python bin/git-agent --verbose        Enable verbose logging
+    git-agent init [--name NAME] [--owner OWNER] [--path PATH]
+    git-agent commit -m MESSAGE [--reasoning REASON] [--files FILE...]
+    git-agent smart-commit DESCRIPTION "agent thought"
+    git-agent status
+    git-agent history [--last N]
+    git-agent inventory
+    git-agent branch NAME [--from BRANCH]
+    git-agent checkout BRANCH
+    git-agent onboard
 """
 
 import sys
 import os
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+import click
+from rich.console import Console
+from rich.table import Table
 
-try:
-    import click
-except ImportError:
-    print("Error: 'click' is required. Install with: pip install click", file=sys.stderr)
-    sys.exit(1)
+from superagent.git_agent import GitAgent
+from superagent.core import AgentConfig
+from superagent.onboard import OnboardingFlow
 
-from superagent.core import AgentConfig, setup_logging, get_logger
-from superagent.git_agent import GitAgent, CommitType
-from superagent.tui import TUI, show_banner
+console = Console()
 
 
 @click.group()
-@click.option("--config", "-c", "config_path", default=None, help="Path to config file")
-@click.option("--keeper", "-k", "keeper_url", default=None, help="Keeper URL")
-@click.option("--verbose", "-v", is_flag=True, help="Enable verbose logging")
+@click.option("--config", "-c", default=None, help="Config TOML path")
+@click.option("--workshop", "-w", default="./workshop", help="Workshop path")
+@click.option("--owner", "-o", default=None, help="Owning agent name")
 @click.pass_context
-def cli(ctx, config_path, keeper_url, verbose):
-    """SuperInstance Git Agent — Workshop manager and repo operator."""
+def cli(ctx, config, workshop, owner):
+    """SuperInstance Git Agent — Workshop operator and commit historian."""
     ctx.ensure_object(dict)
-    ctx.obj["config_path"] = config_path
-    ctx.obj["keeper_url"] = keeper_url
-    ctx.obj["verbose"] = verbose
-
-
-def _make_config(ctx) -> AgentConfig:
-    config_path = ctx.obj.get("config_path")
-    if config_path:
-        try:
-            config = AgentConfig.from_toml(config_path)
-        except Exception:
-            config = AgentConfig.from_dict({"agent": {"name": "git-agent"}})
-    else:
-        config = AgentConfig.from_dict({"agent": {"name": "git-agent"}})
-
-    if ctx.obj.get("keeper_url"):
-        config.keeper_url = ctx.obj["keeper_url"]
-
-    return config
-
-
-def _setup_logging(ctx):
-    level = "DEBUG" if ctx.obj.get("verbose") else "INFO"
-    setup_logging(level=level, agent_name="git-agent")
-
-
-def _make_agent(ctx) -> GitAgent:
-    _setup_logging(ctx)
-    config = _make_config(ctx)
-    agent = GitAgent(config)
-    agent.initialize()
-    return agent
+    cfg = AgentConfig.from_toml(config) if config else AgentConfig(role="git-agent", repo_path=workshop)
+    if workshop != "./workshop":
+        cfg.repo_path = workshop
+    ctx.obj["config"] = cfg
+    ctx.obj["owner"] = owner
 
 
 @cli.command()
-@click.option("--template", "-t", default="default", help="Workshop template to use")
-@click.option("--branch", "-b", default="main", help="Initial branch name")
+@click.option("--name", "-n", default=None, help="Workshop name")
 @click.pass_context
-def init(ctx, template, branch):
-    """Initialize a new workshop from a template."""
-    agent = _make_agent(ctx)
-    tui = TUI()
-    show_banner(tui, version="0.1.0")
-
-    success = agent.init_workshop(template=template, branch=branch)
-    if success:
-        tui.print_success(f"Workshop initialized at {agent.config.repo_path}")
-    else:
-        tui.print_error("Failed to initialize workshop")
+def init(ctx, name):
+    """Initialize a new workshop from the template."""
+    cfg = ctx.obj["config"]
+    owner = ctx.obj["owner"] or "unknown"
+    ga = GitAgent(config=cfg, owner=owner)
+    path = ga.init_workshop(name=name, owner=owner)
+    console.print(f"[green]✓[/] Workshop initialized at [cyan]{path}[/]")
+    console.print(f"  bootcamp/ dojo/ tools/ recipes/ wiki/ TASKBOARD.md JOURNAL.md")
 
 
 @cli.command()
-@click.option("--type", "-t", "commit_type", default="chore", help="Conventional commit type")
-@click.option("--subject", "-s", required=True, help="Commit subject")
-@click.option("--body", "-m", default="", help="Commit body")
-@click.option("--scope", default="", help="Commit scope")
-@click.option("--agent", "-a", "agent_name", default="", help="Agent name attribution")
-@click.option("--all", "add_all", is_flag=True, help="Stage all changes")
-@click.option("--paths", "-p", multiple=True, help="Specific paths to commit")
+@click.option("-m", "--message", required=True, help="Commit message")
+@click.option("--reasoning", "-r", default="", help="WHY this change was made")
+@click.option("--files", "-f", multiple=True, help="Specific files to stage")
 @click.pass_context
-def commit(ctx, commit_type, subject, body, scope, agent_name, add_all, paths):
-    """Make a smart commit with conventional commit format."""
-    agent = _make_agent(ctx)
-    tui = TUI()
-
-    paths_list = list(paths) if paths else None
-    result = agent.smart_commit(
-        commit_type=commit_type,
-        subject=subject,
-        body=body,
-        scope=scope,
-        agent=agent_name,
-        paths=paths_list,
-    )
-
-    if result:
-        tui.print_success(f"Committed: {result[:8]} — {subject}")
+def commit(ctx, message, reasoning, files):
+    """Make a commit with a story-telling message."""
+    cfg = ctx.obj["config"]
+    ga = GitAgent(config=cfg)
+    h = ga.commit(message=message, reasoning=reasoning, files=list(files) if files else None)
+    if h:
+        console.print(f"[green]✓[/] Committed [cyan]{h[:8]}[/] — {message}")
     else:
-        tui.print_warning("No changes to commit")
+        console.print("[yellow]Nothing to commit[/]")
+
+
+@cli.command("smart-commit")
+@click.argument("description")
+@click.argument("thought", default="")
+@click.pass_context
+def smart_commit(ctx, description, thought):
+    """Auto-detect commit type and make a smart commit."""
+    cfg = ctx.obj["config"]
+    ga = GitAgent(config=cfg)
+    h = ga.smart_commit(description, thought)
+    if h:
+        console.print(f"[green]✓[/] Smart commit [cyan]{h[:8]}[/]")
+    else:
+        console.print("[yellow]Nothing to commit[/]")
 
 
 @cli.command()
 @click.pass_context
 def status(ctx):
     """Show workshop status."""
-    agent = _make_agent(ctx)
-    tui = TUI()
-
-    result = agent.get_status()
-    if not result["is_initialized"]:
-        tui.print_warning("Workshop not initialized. Run 'git-agent init' first.")
-        return
-
-    content = (
-        f"[bold]Branch:[/] {result['branch']}\n"
-        f"[bold]Path:[/] {result['repo_path']}\n"
-        f"[bold]Clean:[/] {'Yes' if result['is_clean'] else 'No'}\n"
-    )
-    if result["changed_files"]:
-        content += f"[bold]Changed files:[/] {len(result['changed_files'])}\n"
-        for f in result["changed_files"][:10]:
-            content += f"  {f['status']} {f['path']}\n"
-
-    tui.print_panel("Workshop Status", content)
+    cfg = ctx.obj["config"]
+    ga = GitAgent(config=cfg)
+    s = ga.status()
+    console.print(f"  Branch: [cyan]{s['branch']}[/]")
+    if s["staged"]:
+        console.print(f"  Staged: [green]{len(s['staged'])} files[/]")
+    if s["modified"]:
+        console.print(f"  Modified: [yellow]{len(s['modified'])} files[/]")
+    if s["untracked"]:
+        console.print(f"  Untracked: [dim]{len(s['untracked'])} files[/]")
+    if not any(s[k] for k in ("staged", "modified", "untracked")):
+        console.print("  [green]Working tree clean[/]")
 
 
 @cli.command()
-@click.option("--category", "-c", default=None, help="Filter by category")
+@click.option("--last", "-n", default=15, type=int)
 @click.pass_context
-def inventory(ctx, category):
-    """Show workshop inventory."""
-    agent = _make_agent(ctx)
-    tui = TUI()
-
-    items = agent.get_inventory(category)
-    if not items:
-        tui.print_info("No items in inventory.")
-        return
-
-    rows = []
-    for item in items:
-        rows.append([item["category"], item["path"], item.get("description", "")[:40]])
-    tui.print_table("Workshop Inventory", ["Category", "Path", "Description"], rows)
-
-
-@cli.command()
-@click.option("--limit", "-n", default=20, help="Number of commits to show")
-@click.option("--oneline", is_flag=True, help="Show one-line format")
-@click.pass_context
-def history(ctx, limit, oneline):
+def history(ctx, last):
     """Show commit history."""
-    agent = _make_agent(ctx)
-    tui = TUI()
-
-    commits = agent.get_history(limit=limit)
-    if not commits:
-        tui.print_info("No commits found.")
-        return
-
-    if oneline:
-        for c in commits:
-            tui.print(f"  [cyan]{c.get('short_hash', '?')}[/] {c.get('subject', '')}")
+    cfg = ctx.obj["config"]
+    ga = GitAgent(config=cfg)
+    entries = ga.history(last)
+    if entries:
+        for e in entries:
+            console.print(f"  [cyan]{e[:8]}[/]  {e[9:]}" if len(e) > 9 else f"  {e}")
     else:
-        rows = []
-        for c in commits:
-            rows.append([
-                c.get("short_hash", "?")[:7],
-                c.get("type", ""),
-                c.get("scope", ""),
-                c.get("subject", "")[:40],
-                c.get("agent", ""),
-            ])
-        tui.print_table("Commit History", ["Hash", "Type", "Scope", "Subject", "Agent"], rows)
-
-
-@cli.command()
-@click.argument("name", required=False)
-@click.option("--create", "-c", is_flag=True, help="Create a new branch")
-@click.pass_context
-def branch(ctx, name, create):
-    """List or create branches."""
-    agent = _make_agent(ctx)
-    tui = TUI()
-
-    if name and create:
-        branch_name = agent.create_branch(name)
-        tui.print_success(f"Created and switched to branch: {branch_name}")
-    elif name:
-        branch_name = agent.switch_branch(name)
-        tui.print_success(f"Switched to branch: {branch_name}")
-    else:
-        branches = agent.list_branches()
-        current = agent._git.current_branch() if agent._git else ""
-        for b in branches:
-            marker = " *" if b == current else ""
-            tui.print(f"  [cyan]{b}[/]{marker}")
+        console.print("  [dim]No commits yet[/]")
 
 
 @cli.command()
 @click.pass_context
-def scan(ctx):
-    """Scan workshop for new inventory items."""
-    agent = _make_agent(ctx)
-    tui = TUI()
-
-    discovered = agent.scan_inventory()
-    if discovered:
-        tui.print_success(f"Discovered {len(discovered)} new items:")
-        for item in discovered:
-            tui.print(f"  + {item}")
-    else:
-        tui.print_info("No new items discovered.")
+def inventory(ctx):
+    """List all tools, interpreters, compilers in the workshop."""
+    cfg = ctx.obj["config"]
+    ga = GitAgent(config=cfg)
+    inv = ga.inventory()
+    for cat in ("tools", "interpreters", "compilers"):
+        items = inv.get(cat, [])
+        if items:
+            console.print(f"\n  [bold]{cat.title()}][/]")
+            for item in items:
+                lang = item.get("language", "")
+                console.print(f"    [cyan]{item['name']}[/] ({lang}) — {item['path']}")
+    recipes = inv.get("recipes", [])
+    if recipes:
+        console.print(f"\n  [bold]Recipes[/]")
+        for r in recipes:
+            console.print(f"    [cyan]{r['name']}[/] — {r['path']}")
 
 
 @cli.command()
-@click.option("--non-interactive", is_flag=True, help="Skip interactive prompts")
+@click.argument("name")
+@click.option("--from", "from_branch", default="main")
 @click.pass_context
-def onboard(ctx, non_interactive):
-    """Run the onboarding flow for the Git Agent."""
-    _setup_logging(ctx)
-    config = _make_config(ctx)
-    config.name = config.name or "git-agent"
-    config.role = "workshop-operator"
-    config.capabilities = ["git", "workshop", "inventory", "commit"]
+def branch(ctx, name, from_branch):
+    """Create a new branch."""
+    cfg = ctx.obj["config"]
+    ga = GitAgent(config=cfg)
+    ok = ga.branch(name, from_branch)
+    console.print(f"[green]✓[/] Branch '{name}' created" if ok else f"[red]Failed[/]")
 
-    agent = GitAgent(config)
-    agent.initialize()
 
-    from superagent.onboard import OnboardingFlow
-    flow = OnboardingFlow(agent)
-    flow.run(interactive=not non_interactive)
+@cli.command()
+@click.argument("branch_name")
+@click.pass_context
+def checkout(ctx, branch_name):
+    """Switch to a branch."""
+    cfg = ctx.obj["config"]
+    ga = GitAgent(config=cfg)
+    ok = ga.checkout(branch_name)
+    console.print(f"[green]✓[/] Switched to '{branch_name}'" if ok else f"[red]Failed[/]")
+
+
+@cli.command()
+@click.pass_context
+def onboard(ctx):
+    """Run the interactive onboarding flow."""
+    cfg = ctx.obj["config"]
+    ga = GitAgent(config=cfg, owner=ctx.obj["owner"] or "unknown")
+    flow = OnboardingFlow(ga, keeper_url=cfg.keeper_url)
+    result = flow.run(interactive=True)
+    if result.get("success"):
+        console.print("\n[bold green]Onboarding complete![/]")
+    else:
+        console.print("\n[yellow]Onboarding finished with warnings[/]")
 
 
 if __name__ == "__main__":

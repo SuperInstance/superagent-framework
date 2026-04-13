@@ -1,244 +1,175 @@
 #!/usr/bin/env python3
 """
-Keeper Agent CLI Entry Point
-==============================
+keeper — Keeper Agent CLI
+
+The Keeper holds all secrets and enforces the SuperInstance boundary.
+No other agent stores secrets — they request them through the proxy.
 
 Usage:
-    python bin/keeper serve          Start the keeper server
-    python bin/keeper add-secret     Add a secret to the store
-    python bin/keeper audit-log      Show the audit log
-    python bin/keeper list-agents    List registered agents
-    python bin/keeper list-secrets   List stored secret keys
-    python bin/keeper --onboard      Run the onboarding flow
-    python bin/keeper --config PATH  Use a specific config file
-    python bin/keeper --keeper URL   Override keeper URL
-    python bin/keeper --verbose      Enable verbose logging
+    keeper serve [--host HOST] [--port PORT] [--password PASSWORD]
+    keeper add-secret KEY VALUE [--description DESC]
+    keeper delete-secret KEY
+    keeper list-secrets
+    keeper list-agents
+    keeper audit-log [--last N]
+    keeper onboard
 """
 
 import sys
 import os
 
-# Ensure the parent directory is on the path
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+# Add parent dir to path
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-try:
-    import click
-except ImportError:
-    print("Error: 'click' is required. Install with: pip install click", file=sys.stderr)
-    sys.exit(1)
+import click
+from rich.console import Console
+from rich.table import Table
 
-from superagent.core import AgentConfig, setup_logging, get_logger
 from superagent.keeper import KeeperAgent
-from superagent.tui import TUI, show_banner, LogViewer, StatusPanel
-from superagent.bus import InProcessBus
+from superagent.core import AgentConfig
+
+console = Console()
 
 
 @click.group()
-@click.option("--config", "-c", "config_path", default=None, help="Path to config file")
-@click.option("--keeper", "-k", "keeper_url", default=None, help="Keeper URL")
-@click.option("--verbose", "-v", is_flag=True, help="Enable verbose logging")
-@click.option("--store", "-s", "store_path", default=None, help="Secret store path")
+@click.option("--config", "-c", default=None, help="Path to config TOML file")
+@click.option("--keeper", "-k", default=None, help="Keeper URL (for client commands)")
 @click.pass_context
-def cli(ctx, config_path, keeper_url, verbose, store_path):
-    """SuperInstance Keeper Agent — Secret holder and fleet manager."""
+def cli(ctx, config, keeper):
+    """SuperInstance Keeper Agent — Secret proxy and boundary enforcer."""
     ctx.ensure_object(dict)
-    ctx.obj["config_path"] = config_path
-    ctx.obj["keeper_url"] = keeper_url
-    ctx.obj["verbose"] = verbose
-    ctx.obj["store_path"] = store_path
-
-
-def _make_config(ctx) -> AgentConfig:
-    """Create an AgentConfig from CLI context."""
-    config_path = ctx.obj.get("config_path")
-    if config_path:
-        try:
-            config = AgentConfig.from_toml(config_path)
-        except Exception:
-            config = AgentConfig.from_dict({"agent": {"name": "keeper"}})
-    else:
-        config = AgentConfig.from_dict({"agent": {"name": "keeper"}})
-
-    if ctx.obj.get("keeper_url"):
-        config.keeper_url = ctx.obj["keeper_url"]
-
-    return config
-
-
-def _setup_logging(ctx):
-    """Set up logging based on CLI flags."""
-    level = "DEBUG" if ctx.obj.get("verbose") else "INFO"
-    setup_logging(level=level, agent_name="keeper")
+    cfg = AgentConfig.from_toml(config) if config else AgentConfig(role="keeper")
+    if keeper:
+        cfg.keeper_url = keeper
+    ctx.obj["config"] = cfg
 
 
 @cli.command()
-@click.option("--host", default=None, help="Host to bind to")
-@click.option("--port", default=None, type=int, help="Port to listen on")
+@click.option("--host", "-H", default="0.0.0.0", help="Bind host")
+@click.option("--port", "-p", default=7742, type=int, help="Bind port")
+@click.option("--password", envvar="KEEPER_PASSWORD", required=True,
+              help="Master password for secret encryption")
 @click.pass_context
-def serve(ctx, host, port):
-    """Start the Keeper HTTP server."""
-    _setup_logging(ctx)
-    config = _make_config(ctx)
+def serve(ctx, host, port, password):
+    """Start the Keeper HTTP API server."""
+    cfg = ctx.obj["config"]
+    keeper = KeeperAgent(config=cfg, name="keeper")
+    keeper.init_store(password)
+    keeper.init_audit()
 
-    if host or port:
-        if host:
-            config.keeper_url = f"http://{host}:{port or 7742}"
-        elif port:
-            parts = config.keeper_url.replace("http://", "").split(":")
-            config.keeper_url = f"http://{parts[0]}:{port}"
+    console.print(f"[bold green]Keeper Agent v0.1.0[/]")
+    console.print(f"Binding to [cyan]{host}:{port}[/]")
+    console.print(f"Secrets: [yellow]encrypted at rest (AES-256-GCM)[/]")
+    console.print(f"Boundary: [yellow]fail-closed — secrets never leave SuperInstance[/]")
+    console.print()
 
-    tui = TUI()
-    show_banner(tui, version="0.1.0")
-
-    store_path = ctx.obj.get("store_path")
-    keeper = KeeperAgent(config, store_path=store_path)
-    keeper.initialize()
-    keeper.activate()
+    keeper.serve(host=host, port=port)
 
 
-@cli.command()
+@cli.command("add-secret")
 @click.argument("key")
 @click.argument("value")
-@click.option("--description", "-d", default="", help="Secret description")
-@click.option("--allowed-agents", "-a", multiple=True, help="Agents allowed to access this secret")
-@click.pass_context
-def add_secret(ctx, key, value, description, allowed_agents):
-    """Add a secret to the Keeper's store."""
-    _setup_logging(ctx)
-    config = _make_config(ctx)
-
-    store_path = ctx.obj.get("store_path")
-    keeper = KeeperAgent(config, store_path=store_path)
-    keeper.initialize()
-
-    keeper.secret_store.put(
-        key=key,
-        value=value,
-        description=description,
-        allowed_agents=list(allowed_agents) if allowed_agents else None,
+@click.option("--description", "-d", default="")
+@click.option("--keeper-url", default="http://localhost:7742")
+def add_secret(key, value, description, keeper_url):
+    """Add a secret to the Keeper."""
+    import json, urllib.request
+    payload = json.dumps({"key": key, "value": value, "description": description}).encode()
+    req = urllib.request.Request(
+        f"{keeper_url}/api/secrets/set",
+        data=payload, headers={"Content-Type": "application/json"}, method="POST",
     )
-
-    tui = TUI()
-    tui.print_success(f"Secret '{key}' added to store")
-
-
-@cli.command()
-@click.option("--limit", "-n", default=20, help="Number of entries to show")
-@click.option("--agent", "-a", default=None, help="Filter by requester")
-@click.option("--denied", "show_denied", is_flag=True, help="Show only denied requests")
-@click.pass_context
-def audit_log(ctx, limit, agent, show_denied):
-    """Show the Keeper's audit log."""
-    _setup_logging(ctx)
-    config = _make_config(ctx)
-
-    store_path = ctx.obj.get("store_path")
-    keeper = KeeperAgent(config, store_path=store_path)
-    keeper.initialize()
-
-    tui = TUI()
-    viewer = LogViewer(tui)
-
-    if agent:
-        entries = keeper.audit_log.filter_by(requester=agent)
-    elif show_denied:
-        entries = keeper.audit_log.filter_by(approved=False)
-    else:
-        entries = keeper.audit_log.recent(limit)
-
-    viewer.show_entries([e.__dict__ for e in entries], limit)
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            result = json.loads(resp.read())
+            if result.get("ok"):
+                console.print(f"[green]✓[/] Secret '{key}' stored")
+            else:
+                console.print(f"[red]✗[/] Failed: {result}")
+    except Exception as e:
+        console.print(f"[red]Error:[/] {e}")
 
 
-@cli.command()
-@click.pass_context
-def list_agents(ctx):
-    """List all registered agents."""
-    _setup_logging(ctx)
-    config = _make_config(ctx)
-
-    store_path = ctx.obj.get("store_path")
-    keeper = KeeperAgent(config, store_path=store_path)
-    keeper.initialize()
-
-    tui = TUI()
-    agents = keeper.registry.list_all()
-
-    if not agents:
-        tui.print_info("No agents registered.")
-        return
-
-    rows = []
-    for a in agents:
-        rows.append([a.name, a.role, a.state, a.instance_id, ", ".join(a.capabilities[:3])])
-    tui.print_table("Registered Agents", ["Name", "Role", "State", "Instance", "Capabilities"], rows)
+@cli.command("delete-secret")
+@click.argument("key")
+@click.option("--keeper-url", default="http://localhost:7742")
+def delete_secret(key, keeper_url):
+    """Delete a secret from the Keeper."""
+    import json, urllib.request
+    payload = json.dumps({"key": key}).encode()
+    req = urllib.request.Request(
+        f"{keeper_url}/api/secrets/delete",
+        data=payload, headers={"Content-Type": "application/json"}, method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            result = json.loads(resp.read())
+            console.print(f"[green]✓[/] Deleted '{key}'" if result.get("ok") else f"[yellow]Not found[/]")
+    except Exception as e:
+        console.print(f"[red]Error:[/] {e}")
 
 
-@cli.command()
-@click.pass_context
-def list_secrets(ctx):
-    """List all stored secret keys."""
-    _setup_logging(ctx)
-    config = _make_config(ctx)
-
-    store_path = ctx.obj.get("store_path")
-    keeper = KeeperAgent(config, store_path=store_path)
-    keeper.initialize()
-
-    tui = TUI()
-    keys = keeper.secret_store.list_keys()
-
-    if not keys:
-        tui.print_info("No secrets stored.")
-        return
-
-    for key in keys:
-        entry = keeper.secret_store.get(key)
-        if entry:
-            desc = entry.get("description", "")
-            allowed = ", ".join(entry.get("allowed_agents", [])) or "all"
-            tui.print_info(f"  {key}: {desc} (allowed: {allowed})")
+@cli.command("list-secrets")
+@click.option("--keeper-url", default="http://localhost:7742")
+def list_secrets(keeper_url):
+    """List stored secret keys (values not shown)."""
+    import json, urllib.request
+    req = urllib.request.Request(f"{keeper_url}/api/secrets")
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            result = json.loads(resp.read())
+            table = Table(title="Stored Secrets")
+            table.add_column("Key", style="cyan")
+            table.add_column("#", style="dim")
+            for i, key in enumerate(result.get("keys", []), 1):
+                table.add_row(key, str(i))
+            console.print(table)
+    except Exception as e:
+        console.print(f"[red]Error:[/] {e}")
 
 
-@cli.command()
-@click.option("--non-interactive", is_flag=True, help="Skip interactive prompts")
-@click.pass_context
-def onboard(ctx, non_interactive):
-    """Run the onboarding flow for the Keeper."""
-    _setup_logging(ctx)
-    config = _make_config(ctx)
-    config.name = config.name or "keeper"
-    config.role = "secret-keeper"
-    config.capabilities = ["secrets", "registry", "audit", "boundary"]
+@cli.command("list-agents")
+@click.option("--keeper-url", default="http://localhost:7742")
+def list_agents(keeper_url):
+    """List registered agents."""
+    import json, urllib.request
+    req = urllib.request.Request(f"{keeper_url}/api/agents")
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            result = json.loads(resp.read())
+            table = Table(title="Registered Agents")
+            table.add_column("Name", style="cyan")
+            table.add_column("Role", style="green")
+            table.add_column("State")
+            for agent_id, info in result.get("agents", {}).items():
+                table.add_row(info["name"], info["role"], info["state"])
+            console.print(table)
+    except Exception as e:
+        console.print(f"[red]Error:[/] {e}")
 
-    store_path = ctx.obj.get("store_path")
-    keeper = KeeperAgent(config, store_path=store_path)
-    keeper.initialize()
 
-    from superagent.onboard import OnboardingFlow
-    flow = OnboardingFlow(keeper)
-    flow.run(interactive=not non_interactive)
-
-
-@cli.command()
-@click.pass_context
-def health(ctx):
-    """Check Keeper health."""
-    _setup_logging(ctx)
-    config = _make_config(ctx)
-
-    store_path = ctx.obj.get("store_path")
-    keeper = KeeperAgent(config, store_path=store_path)
-    keeper.initialize()
-
-    tui = TUI()
-    health_results = keeper.registry.health_check()
-
-    rows = []
-    for h in health_results:
-        status_icon = "✓" if h["status"] == "healthy" else "✗"
-        rows.append([h["name"], h["role"], h["status"], h["last_heartbeat"][:19] if h["last_heartbeat"] else "never"])
-
-    tui.print_table("Agent Health", ["Name", "Role", "Status", "Last Heartbeat"], rows)
+@cli.command("audit-log")
+@click.option("--last", "-n", default=20, type=int, help="Number of recent entries")
+@click.option("--keeper-url", default="http://localhost:7742")
+def audit_log(last, keeper_url):
+    """Show recent audit log entries."""
+    import json, urllib.request
+    req = urllib.request.Request(f"{keeper_url}/api/audit/{last}")
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            result = json.loads(resp.read())
+            table = Table(title=f"Audit Log (last {last})")
+            table.add_column("Requester", style="cyan")
+            table.add_column("Key", style="yellow")
+            table.add_column("Purpose")
+            table.add_column("Status", style="green")
+            for entry in result.get("entries", []):
+                status = "[green]OK[/]" if entry["approved"] else f"[red]{entry['reason']}[/]"
+                table.add_row(entry["requester"], entry["key"],
+                              entry["purpose"][:40], status)
+            console.print(table)
+    except Exception as e:
+        console.print(f"[red]Error:[/] {e}")
 
 
 if __name__ == "__main__":

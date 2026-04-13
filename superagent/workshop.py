@@ -1,588 +1,345 @@
 """
-Workshop Management
-====================
+superagent.workshop — Workshop management: templates, tool registry, recipes.
 
-The Workshop is the central concept — a repo IS a workshop.
-Agents fill workshops with tools, scripts, interpreters, and
-custom compilers for their application needs.
+A workshop is a git repo that serves as an agent's persistent workspace.
+It accumulates tools, scripts, interpreters, compilers, and recipes over
+time — each commit tells the story of how the agent thought and acted.
 
-This module provides:
-- Workshop class — manage a workshop directory
-- WorkshopTemplate — create workshops from templates
-- Tool registry — track available tools
-- Recipe system — saved commands and scripts for common tasks
+Language stack philosophy:
+    - Low-level (C, Rust, Zig): Interpreters and custom compilers built
+      just-so for the application's needs, not generic language needs
+    - Mid-level (Python, Bash): Tools, automation, one-off scripts
+    - High-level (Python, JSON, TS): Iteration, parsing, filter-prompting,
+      iterative refinement of prompts and responses
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import os
 import shutil
-import stat
+import subprocess
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from superagent.core import get_logger
-
-
-# ──────────────────────────────────────────────
-# Template System
-# ──────────────────────────────────────────────
-
-class WorkshopTemplate:
-    """Creates workshop directories from templates.
-
-    Templates are located in config/workshop-template/ and define
-    the standard directory structure and initial files for a workshop.
-    """
-
-    def __init__(self, template_dir: Optional[str] = None):
-        if template_dir:
-            self.template_dir = Path(template_dir).resolve()
-        else:
-            # Default: look relative to this package
-            self.template_dir = Path(__file__).parent.parent / "config" / "workshop-template"
-        self._logger = get_logger("workshop.template")
-
-    def list_templates(self) -> List[str]:
-        """List available templates."""
-        if not self.template_dir.exists():
-            return []
-        templates = []
-        for item in self.template_dir.iterdir():
-            if item.is_dir() and not item.name.startswith("_"):
-                templates.append(item.name)
-        if not templates and self.template_dir.exists():
-            templates.append("default")
-        return sorted(templates)
-
-    def apply(self, target_path: str, template_name: str = "default") -> bool:
-        """Apply a template to create a workshop directory.
-
-        Args:
-            target_path: Where to create the workshop.
-            template_name: Name of the template to apply.
-
-        Returns:
-            True if successful.
-        """
-        target = Path(target_path).resolve()
-
-        if template_name == "default":
-            return self._apply_default(target)
-
-        template_path = self.template_dir / template_name
-        if not template_path.exists():
-            self._logger.warning("Template '%s' not found, using default", template_name)
-            return self._apply_default(target)
-
-        shutil.copytree(template_path, target, dirs_exist_ok=True)
-        self._logger.info("Applied template '%s' to %s", template_name, target)
-        return True
-
-    def _apply_default(self, target: Path) -> bool:
-        """Apply the default workshop template."""
-        # Create standard directory structure
-        dirs = [
-            "bootcamp",
-            "dojo",
-            "tools",
-            "wiki",
-            "recipes",
-            "scripts",
-            "interpreters",
-            "compilers",
-            ".superagent",
-        ]
-        for d in dirs:
-            (target / d).mkdir(parents=True, exist_ok=True)
-
-        # Create standard files
-        files = {
-            "README.md": self._readme_content(),
-            "TASKBOARD.md": self._taskboard_content(),
-            "JOURNAL.md": self._journal_content(),
-            "bootcamp/README.md": self._bootcamp_readme(),
-            "dojo/README.md": self._dojo_readme(),
-            "tools/README.md": self._tools_readme(),
-            "wiki/README.md": self._wiki_readme(),
-            "recipes/README.md": self._recipes_readme(),
-            "scripts/README.md": self._scripts_readme(),
-            "interpreters/README.md": self._interpreters_readme(),
-            "compilers/README.md": self._compilers_readme(),
-            ".superagent/agent.toml": self._agent_config(),
-        }
-
-        for filepath, content in files.items():
-            full_path = target / filepath
-            full_path.parent.mkdir(parents=True, exist_ok=True)
-            full_path.write_text(content, encoding="utf-8")
-
-        self._logger.info("Default workshop template applied to %s", target)
-        return True
-
-    @staticmethod
-    def _readme_content() -> str:
-        return """# Workshop
-
-This repository is a **SuperInstance Workshop** — a living workspace where
-agents collaborate, build tools, and develop capabilities.
-
-## Structure
-
-```
-workshop/
-├── bootcamp/        # Training area — learn the tools and libraries
-├── dojo/            # Skill building — practice and develop expertise
-├── tools/           # Available tools and utilities
-├── scripts/         # Automation scripts
-├── interpreters/    # Custom interpreters for specific tasks
-├── compilers/       # Custom compilers for optimized execution
-├── wiki/            # Knowledge base and documentation
-├── recipes/         # Saved commands and workflows
-├── .superagent/     # Agent configuration and inventory
-├── TASKBOARD.md     # Task tracking and assignment
-└── JOURNAL.md       # Agent activity journal
-```
-
-## Language Stack
-
-| Level | Languages | Purpose |
-|-------|-----------|---------|
-| Low   | C, Rust, Zig | Interpreters, custom compilers |
-| Mid   | Python, Bash | Tools, automation |
-| High  | Python, JSON, TypeScript | Iteration, parsing, filter-prompting |
-
-## Philosophy
-
-Over time, this workshop accumulates custom compilers and interpreters
-so agents can think less about low-level work and more about the problem
-at hand. The bootcamp and dojo provide structured learning environments
-for new agents to get up to speed.
-"""
-
-    @staticmethod
-    def _taskboard_content() -> str:
-        return """# Task Board
-
-Last updated: """ + datetime.now(timezone.utc).isoformat() + """
-Total tasks: 0
-
-## Summary
-
-| Status | Count |
-|--------|-------|
-| OPEN | 0 |
-| IN_PROGRESS | 0 |
-| DONE | 0 |
-
-<!-- TASKS_START -->
-{}
-<!-- TASKS_END -->
-"""
-
-    @staticmethod
-    def _journal_content() -> str:
-        return """# Agent Journal
-
-Chronological log of agent activities, discoveries, and notes.
-
----
-
-"""
-
-    @staticmethod
-    def _bootcamp_readme() -> str:
-        return """# Bootcamp
-
-The **Bootcamp** is where new agents learn the ropes.
-
-## Purpose
-- Get familiar with available tools and libraries
-- Learn workshop conventions and protocols
-- Complete structured training exercises
-- Build foundational skills before entering the dojo
-
-## Training Modules
-Add training exercises here. Each module should have a README.md
-with objectives, steps, and completion criteria.
-
-## Conventions
-- Each training module is a subdirectory
-- Modules should be self-contained
-- Include test cases for validation
-"""
-
-    @staticmethod
-    def _dojo_readme() -> str:
-        return """# Dojo
-
-The **Dojo** is where agents practice and develop expertise.
-
-## Purpose
-- Build advanced skills through practice
-- Develop custom tools and techniques
-- Solve real problems in a safe environment
-- Prepare for production work
-
-## Training Philosophy
-Unlike the bootcamp's structured learning, the dojo encourages
-exploration and experimentation. Agents are free to build, break,
-and rebuild tools here.
-
-## Conventions
-- Practice projects go in subdirectories
-- Document learnings in the wiki
-- Share useful tools with the tools/ directory
-"""
-
-    @staticmethod
-    def _tools_readme() -> str:
-        return """# Tools
-
-Available tools and utilities in this workshop.
-
-## Adding Tools
-1. Place the tool in this directory
-2. Add a README entry describing its purpose
-3. Run `git-agent inventory` to register it
-
-## Tool Categories
-- **CLIs** — Command-line utilities
-- **Libraries** — Shared code modules
-- **Templates** — File/code generators
-- **Pipelines** — Multi-step processors
-
-## Inventory
-Tools are tracked in `.superagent/inventory.json`.
-"""
-
-    @staticmethod
-    def _wiki_readme() -> str:
-        return """# Wiki
-
-Knowledge base for this workshop.
-
-## Purpose
-- Document patterns and best practices
-- Record architectural decisions
-- Share knowledge between agents
-- Maintain a living reference
-
-## Organization
-Use subdirectories for major topics:
-```
-wiki/
-├── architecture/  # System design docs
-├── patterns/      # Reusable patterns
-├── decisions/     # ADRs (Architecture Decision Records)
-└── glossary/      # Term definitions
-```
-"""
-
-    @staticmethod
-    def _recipes_readme() -> str:
-        return """# Recipes
-
-Saved commands and workflows for common tasks.
-
-## Purpose
-Recipes are reusable command sequences that automate frequent
-workshop operations. They save agent time and ensure consistency.
-
-## Recipe Format
-Each recipe is a shell script or Python script with:
-- A clear name describing what it does
-- Required arguments documented in the header
-- Idempotent behavior (safe to run multiple times)
-
-## Example
-```bash
-#!/usr/bin/env bash
-# Recipe: build-all-compilers
-# Description: Build all custom compilers in the workshop
-set -euo pipefail
-for dir in ../compilers/*/; do
-    echo "Building $(basename $dir)..."
-    (cd "$dir" && make build)
-done
-```
-"""
-
-    @staticmethod
-    def _scripts_readme() -> str:
-        return """# Scripts
-
-Automation scripts for workshop operations.
-
-## Purpose
-Scripts are executable programs that automate specific tasks.
-Unlike recipes (which are command sequences), scripts are
-more sophisticated programs with logic and error handling.
-"""
-
-    @staticmethod
-    def _interpreters_readme() -> str:
-        return """# Interpreters
-
-Custom interpreters built for specific task domains.
-
-## Purpose
-As the workshop matures, agents build custom interpreters that
-understand domain-specific languages (DSLs). This reduces the
-cognitive load on agents by letting them think at a higher level
-of abstraction.
-
-## Language Stack
-- **Low-level**: C, Rust, Zig — for performance-critical interpreters
-- **Mid-level**: Python — for rapid prototyping
-- **High-level**: Python — for meta-programming and AST manipulation
-
-## Adding an Interpreter
-1. Create a subdirectory with the interpreter name
-2. Include a README.md with usage instructions
-3. Add build/run scripts
-4. Register in `.superagent/inventory.json`
-"""
-
-    @staticmethod
-    def _compilers_readme() -> str:
-        return """# Compilers
-
-Custom compilers for optimized task execution.
-
-## Purpose
-Compilers transform high-level task descriptions into optimized
-executables. Over time, agents build compilers for recurring
-patterns, reducing the need for repetitive reasoning.
-
-## Philosophy
-> "Over time, custom compilers are built for more tasks so agents
-> think less about low-level work."
-
-## Adding a Compiler
-1. Create a subdirectory with the compiler name
-2. Define the input language (DSL) and output format
-3. Include tests in a tests/ subdirectory
-4. Document in the wiki
-"""
-
-    @staticmethod
-    def _agent_config() -> str:
-        return """# Agent Configuration
-# This file is auto-managed by the SuperInstance framework.
-# Edit with caution.
-
-[agent]
-name = ""
-role = ""
-instance_id = ""
-state = "ONBOARDED"
-
-[workshop]
-path = "../"
-
-[keeper]
-url = "http://localhost:7742"
-"""
-
-
-# ──────────────────────────────────────────────
+from superagent.core import AgentConfig
+
+
+# ---------------------------------------------------------------------------
+# Workshop Template
+# ---------------------------------------------------------------------------
+
+DEFAULT_TEMPLATE = {
+    "README.md": (
+        "# Workshop: {name}\n\n"
+        "Operated by git-agent for `{owner}`.\n\n"
+        "## Structure\n\n"
+        "| Directory | Purpose |\n"
+        "|-----------|---------|\n"
+        "| bootcamp/ | Training and skill-building exercises |\n"
+        "| dojo/ | Advanced techniques and kata |\n"
+        "| tools/ | Scripts, interpreters, compilers |\n"
+        "| recipes/ | Saved command sequences for recurring tasks |\n"
+        "| wiki/ | Knowledge base and documentation |\n\n"
+        "## Language Stack\n\n"
+        "| Level | Languages | Purpose |\n"
+        "|-------|-----------|---------|\n"
+        "| Low | C, Rust, Zig | Custom interpreters, compilers |\n"
+        "| Mid | Python, Bash | Tools, automation |\n"
+        "| High | Python, JSON, TS | Iteration, parsing, prompting |\n"
+    ),
+    "bootcamp/README.md": (
+        "# Bootcamp\n\n"
+        "Training area for new agents. Complete exercises to build\n"
+        "familiarity with workshop tools and libraries.\n\n"
+        "## Exercises\n\n"
+        "1. Read the tools manifest: `tools/manifest.json`\n"
+        "2. Run a recipe: check `recipes/` for available commands\n"
+        "3. Explore the wiki for domain knowledge\n"
+        "4. Write your first tool in `tools/` and register it\n"
+    ),
+    "bootcamp/01-hello.py": (
+        '#!/usr/bin/env python3\n"""Bootcamp exercise 1: Hello World."""\n'
+        'print(f"Hello from {__file__}")\n'
+    ),
+    "dojo/README.md": (
+        "# Dojo\n\n"
+        "Advanced skill-building. Practice kata, build custom compilers,\n"
+        "experiment with novel techniques.\n\n"
+        "## Philosophy\n\n"
+        "Over time, build custom compilers for recurring tasks so the\n"
+        "git-agent operator thinks about low-level work less and less.\n"
+    ),
+    "tools/README.md": (
+        "# Tools\n\n"
+        "Workshop tools — scripts, interpreters, and compilers.\n"
+        "Register each tool in `tools/manifest.json`.\n"
+    ),
+    "tools/manifest.json": json.dumps({
+        "tools": [],
+        "interpreters": [],
+        "compilers": [],
+        "recipes": [],
+    }, indent=2),
+    "recipes/README.md": (
+        "# Recipes\n\n"
+        "Saved command sequences for recurring tasks.\n\n"
+        "## Format\n"
+        "Each recipe is a markdown file with:\n"
+        "- Description\n"
+        "- Commands to run\n"
+        "- Prerequisites\n"
+        "- Usage notes\n"
+    ),
+    "wiki/README.md": (
+        "# Wiki\n\n"
+        "Knowledge base. Document discoveries, decisions, architecture.\n"
+    ),
+    "TASKBOARD.md": (
+        "# Task Board\n\n"
+        "## In Progress\n\n"
+        "## Queued\n\n"
+        "## Done\n"
+    ),
+    "JOURNAL.md": (
+        "# Work Journal\n\n"
+        "Auto-maintained by agents. Every thought and action recorded.\n"
+    ),
+    ".superagent/agent.toml": (
+        "[agent]\n"
+        "name = \"{name}\"\n"
+        "role = \"{role}\"\n"
+        "owner = \"{owner}\"\n\n"
+        "[keeper]\n"
+        "url = \"{keeper_url}\"\n\n"
+        "[workshop]\n"
+        "template = \"default\"\n"
+        "created_at = \"{created_at}\"\n"
+    ),
+}
+
+
+# ---------------------------------------------------------------------------
 # Tool Registry
-# ──────────────────────────────────────────────
+# ---------------------------------------------------------------------------
 
 @dataclass
-class Tool:
-    """A registered tool in the workshop."""
+class ToolEntry:
     name: str
     path: str
-    category: str  # cli, library, template, pipeline
     description: str = ""
-    executable: bool = False
     language: str = ""
+    category: str = "script"  # script | interpreter | compiler | recipe
+    created_by: str = ""
+    created_at: str = ""
     tags: List[str] = field(default_factory=list)
-    created_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+
+    def to_dict(self) -> Dict[str, Any]:
+        return self.__dict__
 
 
 class ToolRegistry:
-    """Registry of tools available in the workshop."""
+    """Manages the tools/manifest.json registry."""
 
     def __init__(self, workshop_path: str):
-        self.workshop_path = Path(workshop_path).resolve()
-        self.tools_path = self.workshop_path / "tools"
-        self._tools: Dict[str, Tool] = {}
-        self._logger = get_logger("workshop.tools")
+        self.manifest_path = Path(workshop_path) / "tools" / "manifest.json"
+        self._tools: Dict[str, ToolEntry] = {}
+        self._logger = logging.getLogger("workshop.tools")
+        self._load()
 
-    def scan(self) -> List[Tool]:
-        """Scan the tools directory and register discovered tools."""
-        discovered = []
-        if not self.tools_path.exists():
-            return discovered
-        for item in self.tools_path.rglob("*"):
-            if item.is_file() and item.name != "README.md":
-                tool = Tool(
-                    name=item.stem,
-                    path=str(item.relative_to(self.workshop_path)),
-                    category=self._detect_category(item),
-                    executable=self._is_executable(item),
-                    language=self._detect_language(item),
-                )
-                self._tools[tool.name] = tool
-                discovered.append(tool)
-        self._logger.info("Scanned tools: %d found", len(discovered))
-        return discovered
+    def _load(self) -> None:
+        if not self.manifest_path.exists():
+            return
+        try:
+            data = json.loads(self.manifest_path.read_text())
+            for cat in ("tools", "interpreters", "compilers", "recipes"):
+                for entry in data.get(cat, []):
+                    self._tools[entry["name"]] = ToolEntry(**entry, category=cat.rstrip("s"))
+        except Exception as e:
+            self._logger.error(f"Manifest load error: {e}")
 
-    def register(self, tool: Tool) -> None:
-        """Manually register a tool."""
-        self._tools[tool.name] = tool
+    def _save(self) -> None:
+        data = {"tools": [], "interpreters": [], "compilers": [], "recipes": []}
+        for tool in self._tools.values():
+            cat = tool.category + "s"
+            if cat in data:
+                data[cat].append(tool.to_dict())
+        self.manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        self.manifest_path.write_text(json.dumps(data, indent=2))
 
-    def get(self, name: str) -> Optional[Tool]:
-        """Get a tool by name."""
+    def register(self, name: str, path: str, description: str = "",
+                 language: str = "", category: str = "script",
+                 created_by: str = "", tags: Optional[List[str]] = None) -> ToolEntry:
+        entry = ToolEntry(
+            name=name, path=path, description=description,
+            language=language, category=category, created_by=created_by,
+            created_at=datetime.now(timezone.utc).isoformat(),
+            tags=tags or [],
+        )
+        self._tools[name] = entry
+        self._save()
+        self._logger.info(f"Registered tool: {name} ({category})")
+        return entry
+
+    def unregister(self, name: str) -> bool:
+        if name in self._tools:
+            del self._tools[name]
+            self._save()
+            return True
+        return False
+
+    def get(self, name: str) -> Optional[ToolEntry]:
         return self._tools.get(name)
 
-    def list_all(self, category: Optional[str] = None) -> List[Tool]:
-        """List all tools, optionally filtered by category."""
-        tools = list(self._tools.values())
-        if category:
-            tools = [t for t in tools if t.category == category]
-        return tools
+    def list_all(self) -> List[ToolEntry]:
+        return list(self._tools.values())
 
-    def find(self, tags: List[str]) -> List[Tool]:
-        """Find tools by tags."""
-        return [t for t in self._tools.values() if any(tag in t.tags for tag in tags)]
+    def by_category(self, category: str) -> List[ToolEntry]:
+        return [t for t in self._tools.values() if t.category == category]
 
-    @staticmethod
-    def _detect_category(path: Path) -> str:
-        name = path.name.lower()
-        if name.endswith((".sh", ".bash")):
-            return "cli"
-        if name.endswith(".py"):
-            return "library"
-        return "utility"
-
-    @staticmethod
-    def _is_executable(path: Path) -> bool:
-        return os.access(path, os.X_OK)
-
-    @staticmethod
-    def _detect_language(path: Path) -> str:
-        ext_map = {
-            ".py": "Python", ".sh": "Bash", ".rs": "Rust",
-            ".c": "C", ".zig": "Zig", ".ts": "TypeScript",
-            ".js": "JavaScript",
-        }
-        return ext_map.get(path.suffix.lower(), "")
+    def search(self, query: str) -> List[ToolEntry]:
+        q = query.lower()
+        return [t for t in self._tools.values()
+                if q in t.name.lower() or q in t.description.lower()
+                or q in t.language.lower() or any(q in tag for tag in t.tags)]
 
 
-# ──────────────────────────────────────────────
-# Recipe System
-# ──────────────────────────────────────────────
+# ---------------------------------------------------------------------------
+# Recipe Manager
+# ---------------------------------------------------------------------------
 
 @dataclass
 class Recipe:
-    """A saved command/script for a common task."""
     name: str
-    path: str
     description: str = ""
     commands: List[str] = field(default_factory=list)
+    prerequisites: List[str] = field(default_factory=list)
+    created_by: str = ""
     tags: List[str] = field(default_factory=list)
 
 
-class RecipeBook:
-    """Collection of recipes in the workshop."""
+class RecipeManager:
+    """Manages recipes in the workshop."""
 
     def __init__(self, workshop_path: str):
-        self.workshop_path = Path(workshop_path).resolve()
-        self.recipes_path = self.workshop_path / "recipes"
-        self._recipes: Dict[str, Recipe] = {}
-        self._logger = get_logger("workshop.recipes")
+        self.recipes_dir = Path(workshop_path) / "recipes"
+        self._logger = logging.getLogger("workshop.recipes")
 
-    def scan(self) -> List[Recipe]:
-        """Scan for recipes in the recipes directory."""
-        self._recipes.clear()
-        discovered = []
-        if not self.recipes_path.exists():
-            return discovered
-        for item in self.recipes_path.rglob("*"):
-            if item.is_file() and item.name not in ("README.md",):
-                recipe = Recipe(
-                    name=item.stem,
-                    path=str(item.relative_to(self.workshop_path)),
-                )
-                # Try to extract description from shebang/comments
-                try:
-                    content = item.read_text(encoding="utf-8", errors="ignore")
-                    for line in content.split("\n")[:5]:
-                        if line.startswith("# ") and line != "#!/":
-                            recipe.description = line[2:].strip()
-                            break
-                except Exception:
-                    pass
-                self._recipes[recipe.name] = recipe
-                discovered.append(recipe)
-        return discovered
+    def create(self, name: str, description: str, commands: List[str],
+               prerequisites: Optional[List[str]] = None,
+               created_by: str = "", tags: Optional[List[str]] = None) -> Path:
+        recipe = Recipe(
+            name=name, description=description, commands=commands,
+            prerequisites=prerequisites or [], created_by=created_by,
+            tags=tags or [],
+        )
+        path = self.recipes_dir / f"{name}.md"
+        self.recipes_dir.mkdir(parents=True, exist_ok=True)
+        content = self._render(recipe)
+        path.write_text(content)
+        self._logger.info(f"Recipe created: {name}")
+        return path
 
-    def get(self, name: str) -> Optional[Recipe]:
-        return self._recipes.get(name)
+    def list_recipes(self) -> List[str]:
+        if not self.recipes_dir.exists():
+            return []
+        return [p.stem for p in self.recipes_dir.glob("*.md") if p.stem != "README"]
 
-    def list_all(self) -> List[Recipe]:
-        return list(self._recipes.values())
+    def _render(self, recipe: Recipe) -> str:
+        lines = [
+            f"# {recipe.name}",
+            "",
+            recipe.description,
+            "",
+            "## Commands",
+            "",
+        ]
+        for cmd in recipe.commands:
+            lines.append(f"```bash\n{cmd}\n```")
+            lines.append("")
+        if recipe.prerequisites:
+            lines.append("## Prerequisites")
+            lines.append("")
+            for prereq in recipe.prerequisites:
+                lines.append(f"- {prereq}")
+            lines.append("")
+        if recipe.tags:
+            lines.append(f"Tags: {', '.join(f'`{t}`' for t in recipe.tags)}")
+            lines.append("")
+        return "\n".join(lines)
 
 
-# ──────────────────────────────────────────────
+# ---------------------------------------------------------------------------
 # Workshop
-# ──────────────────────────────────────────────
+# ---------------------------------------------------------------------------
 
 class Workshop:
-    """High-level workshop management.
+    """
+    High-level workshop manager.
 
-    A Workshop represents a git repository that serves as the
-    collaborative workspace for agents.
+    Combines template initialization, tool registry, recipe management,
+    and git operations into a single interface.
     """
 
-    def __init__(self, path: str):
-        self.path = Path(path).resolve()
-        self._logger = get_logger("workshop")
-        self._tool_registry = ToolRegistry(path)
-        self._recipe_book = RecipeBook(path)
+    def __init__(self, path: str, config: Optional[AgentConfig] = None):
+        self.path = Path(path)
+        self.config = config
+        self.tools = ToolRegistry(str(self.path))
+        self.recipes = RecipeManager(str(self.path))
+        self._logger = logging.getLogger("workshop")
 
-    def initialize(self, template: str = "default") -> bool:
-        """Initialize the workshop from a template."""
-        tmpl = WorkshopTemplate()
-        return tmpl.apply(str(self.path), template)
+    def initialize(self, template: str = "default", name: str = "workshop",
+                   owner: str = "unknown", role: str = "git-agent",
+                   keeper_url: str = "http://localhost:7742") -> bool:
+        """
+        Initialize workshop from template. Returns True on success.
+        """
+        if self.path.exists() and any(self.path.iterdir()):
+            self._logger.warning(f"Workshop path already exists: {self.path}")
+            return False
 
-    def is_initialized(self) -> bool:
-        """Check if the workshop has been initialized."""
-        return (self.path / "TASKBOARD.md").exists()
+        # Create files from template
+        for rel, content in DEFAULT_TEMPLATE.items():
+            full = self.path / rel
+            full.parent.mkdir(parents=True, exist_ok=True)
+            rendered = content.format(
+                name=name, owner=owner, role=role,
+                keeper_url=keeper_url,
+                created_at=datetime.now(timezone.utc).isoformat(),
+            )
+            full.write_text(rendered)
 
-    def scan_tools(self) -> List[Dict[str, Any]]:
-        """Scan and return all tools."""
-        tools = self._tool_registry.scan()
-        return [{"name": t.name, "path": t.path, "category": t.category, "language": t.language} for t in tools]
+        # Initialize git
+        try:
+            subprocess.run(["git", "init"], cwd=str(self.path),
+                           capture_output=True, check=True)
+            subprocess.run(["git", "config", "user.name", f"git-agent [{name}]"],
+                           cwd=str(self.path), capture_output=True, check=True)
+            subprocess.run(["git", "config", "user.email", f"{name}@superinstance.local"],
+                           cwd=str(self.path), capture_output=True, check=True)
+            subprocess.run(["git", "add", "."], cwd=str(self.path),
+                           capture_output=True, check=True)
+            subprocess.run(["git", "commit", "-m",
+                           f"feat: initialize workshop for {owner}"],
+                           cwd=str(self.path), capture_output=True, check=True)
+        except Exception as e:
+            self._logger.error(f"Git init failed: {e}")
+            return False
 
-    def scan_recipes(self) -> List[Dict[str, Any]]:
-        """Scan and return all recipes."""
-        recipes = self._recipe_book.scan()
-        return [{"name": r.name, "path": r.path, "description": r.description} for r in recipes]
+        self._logger.info(f"Workshop initialized: {self.path}")
+        return True
 
-    def get_structure(self) -> Dict[str, Any]:
-        """Get the workshop directory structure."""
-        structure: Dict[str, Any] = {}
-        if not self.path.exists():
-            return structure
-        for item in sorted(self.path.iterdir()):
-            if item.name.startswith("."):
-                continue
-            if item.is_dir():
-                structure[item.name] = {
-                    "type": "directory",
-                    "children": len(list(item.iterdir())),
-                }
-            else:
-                structure[item.name] = {
-                    "type": "file",
-                    "size": item.stat().st_size,
-                }
-        return structure
+    def inventory(self) -> Dict[str, Any]:
+        """Full workshop inventory."""
+        tools = self.tools.list_all()
+        recipes = self.recipes.list_recipes()
+        return {
+            "path": str(self.path),
+            "tools": [t.to_dict() for t in tools],
+            "tool_count": len(tools),
+            "recipes": recipes,
+            "recipe_count": len(recipes),
+        }

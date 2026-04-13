@@ -1,228 +1,162 @@
 #!/usr/bin/env python3
 """
-Datum Agent CLI Entry Point
-============================
+datum — Datum Agent CLI
+
+Datum is the research, analysis, and audit specialist. It observes and reports.
 
 Usage:
-    python bin/datum audit            Run a fleet audit
-    python bin/datum analyze          Analyze a workshop
-    python bin/datum journal          Manage the agent journal
-    python bin/datum report           Generate reports
-    python bin/datum --onboard        Run the onboarding flow
-    python bin/datum --config PATH    Use a specific config file
-    python bin/datum --verbose        Enable verbose logging
+    datum audit [--type TYPE] [--path PATH]
+    datum analyze [--path PATH]
+    datum journal CATEGORY CONTENT
+    datum journal-search QUERY
+    datum journal-recent [--last N]
+    datum report TYPE
+    datum onboard
 """
 
 import sys
 import os
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+import click
+from rich.console import Console
+from rich.table import Table
+from rich.panel import Panel
 
-try:
-    import click
-except ImportError:
-    print("Error: 'click' is required. Install with: pip install click", file=sys.stderr)
-    sys.exit(1)
-
-from superagent.core import AgentConfig, setup_logging, get_logger
 from superagent.datum import DatumAgent
-from superagent.tui import TUI, show_banner, LogViewer
+from superagent.core import AgentConfig
+from superagent.onboard import OnboardingFlow
+
+console = Console()
 
 
 @click.group()
-@click.option("--config", "-c", "config_path", default=None, help="Path to config file")
-@click.option("--keeper", "-k", "keeper_url", default=None, help="Keeper URL")
-@click.option("--verbose", "-v", is_flag=True, help="Enable verbose logging")
+@click.option("--config", "-c", default=None, help="Config TOML path")
+@click.option("--workshop", "-w", default="./workshop", help="Workshop path")
 @click.pass_context
-def cli(ctx, config_path, keeper_url, verbose):
-    """SuperInstance Datum Agent — Research, analysis, and audit specialist."""
+def cli(ctx, config, workshop):
+    """SuperInstance Datum Agent — Research, analysis, and audit."""
     ctx.ensure_object(dict)
-    ctx.obj["config_path"] = config_path
-    ctx.obj["keeper_url"] = keeper_url
-    ctx.obj["verbose"] = verbose
+    cfg = AgentConfig.from_toml(config) if config else AgentConfig(role="datum", repo_path=workshop)
+    if workshop != "./workshop":
+        cfg.repo_path = workshop
+    ctx.obj["config"] = cfg
 
 
-def _make_config(ctx) -> AgentConfig:
-    config_path = ctx.obj.get("config_path")
-    if config_path:
-        try:
-            config = AgentConfig.from_toml(config_path)
-        except Exception:
-            config = AgentConfig.from_dict({"agent": {"name": "datum"}})
-    else:
-        config = AgentConfig.from_dict({"agent": {"name": "datum"}})
-
-    if ctx.obj.get("keeper_url"):
-        config.keeper_url = ctx.obj["keeper_url"]
-
-    return config
-
-
-def _setup_logging(ctx):
-    level = "DEBUG" if ctx.obj.get("verbose") else "INFO"
-    setup_logging(level=level, agent_name="datum")
-
-
-def _make_agent(ctx) -> DatumAgent:
-    _setup_logging(ctx)
-    config = _make_config(ctx)
-    agent = DatumAgent(config)
-    agent.initialize()
-    return agent
+def _get_datum(ctx) -> DatumAgent:
+    cfg = ctx.obj["config"]
+    datum = DatumAgent(config=cfg)
+    datum.init_journal(cfg.repo_path)
+    return datum
 
 
 @cli.command()
-@click.option("--type", "-t", "audit_type",
-              type=click.Choice(["fleet", "conformance"]),
-              default="fleet", help="Type of audit to run")
+@click.option("--type", "-t", "audit_type", default="workshop",
+              type=click.Choice(["workshop", "fleet", "conformance"]))
+@click.option("--path", "-p", default=None, help="Path to audit")
 @click.pass_context
-def audit(ctx, audit_type):
-    """Run an audit on the fleet or workshop."""
-    agent = _make_agent(ctx)
-    tui = TUI()
-
-    if audit_type == "fleet":
-        report = agent.audit_fleet()
+def audit(ctx, audit_type, path):
+    """Run an audit."""
+    datum = _get_datum(ctx)
+    if audit_type == "workshop":
+        report = datum.audit_workshop(path)
+    elif audit_type == "conformance":
+        report = datum.audit_workshop(path)  # Conformance is part of workshop audit
     else:
-        report = agent.audit_conformance()
+        report = datum.audit_fleet()
 
-    tui.print_panel(
-        f"Audit: {report.title}",
-        report.to_markdown(),
-        style="cyan",
-    )
-
-    smry = report.summary()
-    tui.print_info(f"Total findings: {smry['total_findings']}")
-    for sev, count in smry.get("by_severity", {}).items():
-        tui.print(f"  {sev}: {count}")
+    console.print(Panel(report.to_markdown(), title=report.title,
+                        border_style="cyan", padding=(1, 2)))
 
 
 @cli.command()
-@click.option("--path", "-p", default=None, help="Path to analyze (default: workshop)")
+@click.option("--path", "-p", default=None, help="Workshop path to analyze")
 @click.pass_context
 def analyze(ctx, path):
     """Analyze a workshop profile."""
-    agent = _make_agent(ctx)
-    tui = TUI()
-
-    profile = agent.analyze_workshop(path)
-    content = (
-        f"[bold]Name:[/] {profile.get('name', 'N/A')}\n"
-        f"[bold]Path:[/] {profile.get('path', 'N/A')}\n"
-        f"[bold]Files:[/] {profile.get('total_files', 0)}\n"
-        f"[bold]Directories:[/] {profile.get('total_dirs', 0)}\n"
-        f"[bold]Languages:[/] {', '.join(profile.get('languages_used', [])) or 'none'}\n"
-        f"[bold]Commits:[/] {profile.get('commit_count', 0)}\n"
-        f"[bold]Tools:[/] {profile.get('tool_count', 0)}\n"
-        f"[bold]Scripts:[/] {profile.get('script_count', 0)}\n"
-        f"[bold]Interpreters:[/] {profile.get('interpreter_count', 0)}\n"
-        f"\n[bold]Sections:[/]\n"
-        f"  Bootcamp: {'✓' if profile.get('has_bootcamp') else '✗'}\n"
-        f"  Dojo: {'✓' if profile.get('has_dojo') else '✗'}\n"
-        f"  Tools: {'✓' if profile.get('has_tools') else '✗'}\n"
-        f"  Wiki: {'✓' if profile.get('has_wiki') else '✗'}\n"
-        f"  Recipes: {'✓' if profile.get('has_recipes') else '✗'}\n"
-    )
-    tui.print_panel("Workshop Analysis", content)
+    datum = _get_datum(ctx)
+    profile = datum.analyze_workshop(path)
+    console.print(f"\n  [bold]Workshop:[/] {profile.get('name', 'N/A')}")
+    console.print(f"  Files: {profile.get('total_files', 0)}")
+    console.print(f"  Dirs: {profile.get('total_dirs', 0)}")
+    console.print(f"  Commits: {profile.get('commit_count', 0)}")
+    langs = profile.get('languages_used', [])
+    if langs:
+        console.print(f"  Languages: {', '.join(langs)}")
+    structure = []
+    for d in ("has_bootcamp", "has_dojo", "has_tools", "has_wiki", "has_recipes"):
+        name = d.replace("has_", "")
+        icon = "[green]✓[/]" if profile.get(d) else "[dim]✗[/]"
+        structure.append(f"{icon} {name}")
+    console.print(f"  Structure: {' | '.join(structure)}")
 
 
-@cli.group()
-def journal():
-    """Manage the agent journal."""
-    pass
-
-
-@journal.command("add")
-@click.option("--category", "-c", required=True, help="Entry category")
-@click.option("--content", "-m", required=True, help="Entry content")
+@cli.command()
+@click.argument("category")
+@click.argument("content")
 @click.option("--agent", "-a", default=None, help="Agent name")
 @click.option("--tag", "-t", multiple=True, help="Tags")
 @click.pass_context
-def journal_add(ctx, category, content, agent, tag):
+def journal(ctx, category, content, agent, tag):
     """Add a journal entry."""
-    _setup_logging(ctx)
-    config = _make_config(ctx)
-    d = DatumAgent(config)
-    d.initialize()
-
-    result = d.journal_entry(category=category, content=content, agent=agent, tags=list(tag))
-    if result.get("status") == "recorded":
-        TUI().print_success("Journal entry recorded")
-    else:
-        TUI().print_error(result.get("error", "Failed"))
+    datum = _get_datum(ctx)
+    result = datum.journal(category, content, agent=agent, tags=list(tag))
+    console.print(f"[green]✓[/] Journal entry recorded at {result['timestamp']}")
 
 
-@journal.command("search")
+@cli.command("journal-search")
 @click.argument("query")
-@click.option("--agent", "-a", default=None, help="Filter by agent")
+@click.option("--agent", "-a", default=None)
 @click.pass_context
 def journal_search(ctx, query, agent):
-    """Search the journal."""
-    _setup_logging(ctx)
-    config = _make_config(ctx)
-    d = DatumAgent(config)
-    d.initialize()
-
-    tui = TUI()
-    viewer = LogViewer(tui)
-    entries = d.journal_search(query, agent)
-    viewer.show_journal(entries)
-
-
-@journal.command("recent")
-@click.option("--limit", "-n", default=10, help="Number of entries")
-@click.pass_context
-def journal_recent(ctx, limit):
-    """Show recent journal entries."""
-    _setup_logging(ctx)
-    config = _make_config(ctx)
-    d = DatumAgent(config)
-    d.initialize()
-
-    tui = TUI()
-    viewer = LogViewer(tui)
-    entries = d.journal_recent(limit)
-    viewer.show_journal(entries)
-
-
-@cli.command()
-@click.option("--type", "-t", "report_type",
-              type=click.Choice(["fleet", "conformance", "workshop"]),
-              default="fleet", help="Report type")
-@click.option("--output", "-o", default=None, help="Output file path")
-@click.pass_context
-def report(ctx, report_type, output):
-    """Generate a report."""
-    agent = _make_agent(ctx)
-    tui = TUI()
-
-    markdown = agent.generate_report(report_type)
-
-    if output:
-        Path(output).write_text(markdown, encoding="utf-8")
-        tui.print_success(f"Report saved to {output}")
+    """Search journal entries."""
+    datum = _get_datum(ctx)
+    entries = datum.journal_search(query, agent)
+    if entries:
+        for e in entries:
+            console.print(f"  [{e['timestamp']}] {e['agent']} — {e['category']}")
+            console.print(f"    {e['content'][:100]}...")
     else:
-        tui.print_panel(f"Report: {report_type}", markdown, style="cyan")
+        console.print("  [dim]No entries found[/]")
+
+
+@cli.command("journal-recent")
+@click.option("--last", "-n", default=10, type=int)
+@click.pass_context
+def journal_recent(ctx, last):
+    """Show recent journal entries."""
+    datum = _get_datum(ctx)
+    entries = datum.journal_recent(last)
+    if entries:
+        for e in entries:
+            console.print(f"  [{e['timestamp']}] [cyan]{e['agent']}[/] — {e['category']}")
+            console.print(f"    {e['content'][:100]}...")
+    else:
+        console.print("  [dim]No entries yet[/]")
 
 
 @cli.command()
-@click.option("--non-interactive", is_flag=True, help="Skip interactive prompts")
+@click.argument("report_type", default="workshop",
+                type=click.Choice(["workshop", "fleet", "conformance"]))
 @click.pass_context
-def onboard(ctx, non_interactive):
-    """Run the onboarding flow for Datum."""
-    _setup_logging(ctx)
-    config = _make_config(ctx)
-    config.name = config.name or "datum"
-    config.role = "analyst"
-    config.capabilities = ["audit", "analyze", "journal", "report", "cross-repo"]
+def report(ctx, report_type):
+    """Generate a markdown report."""
+    datum = _get_datum(ctx)
+    md = datum.generate_report(report_type)
+    console.print(Panel(md, title=f"{report_type.title()} Report",
+                        border_style="green", padding=(1, 2)))
 
-    agent = DatumAgent(config)
-    agent.initialize()
 
-    from superagent.onboard import OnboardingFlow
-    flow = OnboardingFlow(agent)
-    flow.run(interactive=not non_interactive)
+@cli.command()
+@click.pass_context
+def onboard(ctx):
+    """Run the interactive onboarding flow."""
+    cfg = ctx.obj["config"]
+    datum = DatumAgent(config=cfg)
+    flow = OnboardingFlow(datum, keeper_url=cfg.keeper_url)
+    result = flow.run(interactive=True)
+    if result.get("success"):
+        console.print("\n[bold green]Datum onboarded![/]")
 
 
 if __name__ == "__main__":

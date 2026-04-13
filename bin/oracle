@@ -1,190 +1,178 @@
 #!/usr/bin/env python3
 """
-Oracle Agent CLI Entry Point
-=============================
+oracle — Oracle Agent CLI
+
+The Oracle coordinates the fleet — manages the task board, discovers agents,
+and dispatches work to the right agent at the right time.
 
 Usage:
-    python bin/oracle board            Show the task board
-    python bin/oracle dispatch         Dispatch a task to an agent
-    python bin/oracle discover         Discover agents in the fleet
-    python bin/oracle status           Show oracle status
-    python bin/oracle add-task         Add a new task
-    python bin/oracle --onboard        Run the onboarding flow
-    python bin/oracle --config PATH    Use a specific config file
-    python bin/oracle --verbose        Enable verbose logging
+    oracle board [--workshop PATH]
+    oracle add "task title" --desc DESCRIPTION [--priority PRIORITY]
+    oracle dispatch TASK_ID [--agent AGENT]
+    oracle auto-dispatch
+    oracle discover
+    oracle status
+    oracle onboard
 """
 
 import sys
 import os
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+import click
+from rich.console import Console
+from rich.table import Table
 
-try:
-    import click
-except ImportError:
-    print("Error: 'click' is required. Install with: pip install click", file=sys.stderr)
-    sys.exit(1)
+from superagent.oracle import OracleAgent, TaskBoard, Priority, TaskStatus
+from superagent.core import AgentConfig
+from superagent.onboard import OnboardingFlow
 
-from superagent.core import AgentConfig, setup_logging, get_logger
-from superagent.oracle import OracleAgent, Priority, TaskStatus
-from superagent.tui import TUI, show_banner, TaskBoardViewer
+console = Console()
 
 
 @click.group()
-@click.option("--config", "-c", "config_path", default=None, help="Path to config file")
-@click.option("--keeper", "-k", "keeper_url", default=None, help="Keeper URL")
-@click.option("--verbose", "-v", is_flag=True, help="Enable verbose logging")
+@click.option("--config", "-c", default=None, help="Config TOML path")
+@click.option("--workshop", "-w", default="./workshop", help="Workshop path")
 @click.pass_context
-def cli(ctx, config_path, keeper_url, verbose):
+def cli(ctx, config, workshop):
     """SuperInstance Oracle Agent — Fleet coordination and task dispatch."""
     ctx.ensure_object(dict)
-    ctx.obj["config_path"] = config_path
-    ctx.obj["keeper_url"] = keeper_url
-    ctx.obj["verbose"] = verbose
+    cfg = AgentConfig.from_toml(config) if config else AgentConfig(role="oracle", repo_path=workshop)
+    if workshop != "./workshop":
+        cfg.repo_path = workshop
+    ctx.obj["config"] = cfg
 
 
-def _make_config(ctx) -> AgentConfig:
-    config_path = ctx.obj.get("config_path")
-    if config_path:
-        try:
-            config = AgentConfig.from_toml(config_path)
-        except Exception:
-            config = AgentConfig.from_dict({"agent": {"name": "oracle"}})
-    else:
-        config = AgentConfig.from_dict({"agent": {"name": "oracle"}})
-
-    if ctx.obj.get("keeper_url"):
-        config.keeper_url = ctx.obj["keeper_url"]
-
-    return config
+def _get_oracle(ctx) -> OracleAgent:
+    cfg = ctx.obj["config"]
+    oracle = OracleAgent(config=cfg)
+    oracle.init_board(cfg.repo_path)
+    return oracle
 
 
-def _setup_logging(ctx):
-    level = "DEBUG" if ctx.obj.get("verbose") else "INFO"
-    setup_logging(level=level, agent_name="oracle")
-
-
-def _make_agent(ctx) -> OracleAgent:
-    _setup_logging(ctx)
-    config = _make_config(ctx)
-    agent = OracleAgent(config)
-    agent.initialize()
-    return agent
-
-
-@cli.command()
+@cli.command("board")
 @click.pass_context
 def board(ctx):
     """Show the current task board."""
-    agent = _make_agent(ctx)
-    tui = TUI()
-    viewer = TaskBoardViewer(tui)
+    oracle = _get_oracle(ctx)
+    state = oracle.show_board()
 
-    board_data = agent.show_board()
-    viewer.show_summary(board_data)
-    viewer.show_board(board_data.get("tasks", []))
+    if "error" in state:
+        console.print(f"[red]{state['error']}[/]")
+        return
+
+    table = Table(title=f"Task Board ({state['total']} tasks)")
+    table.add_column("ID", style="cyan")
+    table.add_column("Title")
+    table.add_column("Priority")
+    table.add_column("Status")
+    table.add_column("Assignee")
+
+    for t in state["tasks"]:
+        priority_style = {"CRITICAL": "red bold", "HIGH": "red",
+                         "MEDIUM": "yellow", "LOW": "dim", "BACKLOG": "dim"}
+        style = priority_style.get(t["priority"], "")
+        status_icon = {"OPEN": "[ ]", "IN_PROGRESS": "[~]",
+                      "DONE": "[x]", "BLOCKED": "[!]"}.get(t["status"], "[?]")
+        table.add_row(t["id"], t["title"][:50], f"[{style}]{t['priority']}[/]",
+                     f"{status_icon} {t['status']}", t.get("assignee") or "—")
+
+    console.print(table)
+    console.print(f"\n  [green]{state['done']} done[/] | [yellow]{state['in_progress']} active[/] | {state['open']} open")
+
+
+@cli.command("add")
+@click.argument("title")
+@click.option("--desc", "-d", default="")
+@click.option("--priority", "-p", default="medium", type=click.Choice(["critical", "high", "medium", "low", "backlog"]))
+@click.option("--requested-by", "-r", default="")
+@click.option("--capabilities", "--cap", multiple=True)
+@click.pass_context
+def add(ctx, title, desc, priority, requested_by, capabilities):
+    """Add a new task to the board."""
+    oracle = _get_oracle(ctx)
+    result = oracle.add_task(
+        title=title, description=desc, priority=priority,
+        requested_by=requested_by, capabilities=list(capabilities),
+    )
+    if "task" in result:
+        console.print(f"[green]✓[/] {result['task']['id']}: {title}")
+    else:
+        console.print(f"[red]{result.get('error')}[/]")
 
 
 @cli.command()
 @click.argument("task_id")
-@click.option("--agent", "-a", "agent_name", default=None, help="Target agent name")
+@click.option("--agent", "-a", default=None, help="Target agent name")
 @click.pass_context
-def dispatch(ctx, task_id, agent_name):
-    """Dispatch a task to an agent."""
-    agent = _make_agent(ctx)
-    tui = TUI()
-
-    result = agent.dispatch(task_id, agent_name)
+def dispatch(ctx, task_id, agent):
+    """Manually dispatch a task to an agent."""
+    oracle = _get_oracle(ctx)
+    result = oracle.dispatch(task_id, agent_name=agent)
     if result.get("status") == "dispatched":
-        tui.print_success(f"Task {task_id} dispatched to {result.get('assignee')}")
+        console.print(f"[green]✓[/] {task_id} -> {result['assignee']}")
     else:
-        tui.print_error(f"Dispatch failed: {result.get('error', 'unknown')}")
+        console.print(f"[red]{result.get('error')}[/]")
+
+
+@cli.command("auto-dispatch")
+@click.pass_context
+def auto_dispatch(ctx):
+    """Auto-dispatch all open unassigned tasks."""
+    oracle = _get_oracle(ctx)
+    results = oracle.auto_dispatch()
+    for r in results:
+        if r.get("status") == "dispatched":
+            console.print(f"  [green]✓[/] {r['task_id']} -> {r['assignee']}")
+        else:
+            console.print(f"  [red]✗[/] {r.get('error', 'unknown')}")
+    if not results:
+        console.print("  [dim]No tasks to dispatch[/]")
 
 
 @cli.command()
 @click.pass_context
 def discover(ctx):
-    """Discover agents in the fleet."""
-    agent = _make_agent(ctx)
-    tui = TUI()
-
-    result = agent.discover()
-    agents = result.get("agents", [])
-
-    if not agents:
-        tui.print_info("No agents discovered.")
-        return
-
-    rows = []
-    for a in agents:
-        rows.append([a["name"], a["role"], a["state"], ", ".join(a.get("capabilities", []))])
-    tui.print_table("Discovered Agents", ["Name", "Role", "State", "Capabilities"], rows)
+    """Show discovered fleet agents."""
+    oracle = _get_oracle(ctx)
+    agents = oracle._discovery.list_fleet()
+    if agents:
+        table = Table(title="Fleet Agents")
+        table.add_column("Name", style="cyan")
+        table.add_column("Role", style="green")
+        table.add_column("Capabilities")
+        table.add_column("State")
+        for a in agents:
+            table.add_row(a["name"], a["role"],
+                         ", ".join(a["capabilities"]) or "—", a["state"])
+        console.print(table)
+    else:
+        console.print("  [dim]No agents discovered yet[/]")
 
 
 @cli.command()
 @click.pass_context
 def status(ctx):
     """Show oracle status."""
-    agent = _make_agent(ctx)
-    tui = TUI()
-
-    result = agent.status()
-    content = (
-        f"[bold]Name:[/] {result['name']}\n"
-        f"[bold]State:[/] {result['state']}\n"
-        f"[bold]Dispatch Count:[/] {result['dispatch_count']}\n"
-        f"[bold]Board Path:[/] {result.get('board_path', 'N/A')}\n"
-        f"[bold]Fleet Size:[/] {result['fleet_size']}\n"
-    )
-    tui.print_panel("Oracle Status", content)
+    oracle = _get_oracle(ctx)
+    s = oracle.status()
+    console.print(f"  Name: [cyan]{s['name']}[/]")
+    console.print(f"  State: [green]{s['state']}[/]")
+    console.print(f"  Dispatched: {s['dispatch_count']} tasks")
+    console.print(f"  Fleet size: {s['fleet_size']} agents")
+    console.print(f"  Tasks: {s['tasks_total']}")
 
 
 @cli.command()
-@click.option("--title", "-t", required=True, help="Task title")
-@click.option("--description", "-d", default="", help="Task description")
-@click.option("--priority", "-p", default="medium",
-              type=click.Choice(["critical", "high", "medium", "low", "backlog"]),
-              help="Task priority")
-@click.option("--capabilities", "-c", multiple=True, help="Required agent capabilities")
-@click.option("--requested-by", "-r", default="cli", help="Who requested this task")
 @click.pass_context
-def add_task(ctx, title, description, priority, capabilities, requested_by):
-    """Add a new task to the board."""
-    agent = _make_agent(ctx)
-    tui = TUI()
-
-    result = agent.add_task(
-        title=title,
-        description=description,
-        priority=priority,
-        requested_by=requested_by,
-        capabilities=list(capabilities) if capabilities else None,
-    )
-
-    if result.get("status") == "created":
-        task = result["task"]
-        tui.print_success(f"Task {task['id']} created: {title}")
-    else:
-        tui.print_error(f"Failed: {result.get('error', 'unknown')}")
-
-
-@cli.command()
-@click.option("--non-interactive", is_flag=True, help="Skip interactive prompts")
-@click.pass_context
-def onboard(ctx, non_interactive):
-    """Run the onboarding flow for the Oracle."""
-    _setup_logging(ctx)
-    config = _make_config(ctx)
-    config.name = config.name or "oracle"
-    config.role = "fleet-coordinator"
-    config.capabilities = ["coordination", "dispatch", "discovery", "task-management"]
-
-    agent = OracleAgent(config)
-    agent.initialize()
-
-    from superagent.onboard import OnboardingFlow
-    flow = OnboardingFlow(agent)
-    flow.run(interactive=not non_interactive)
+def onboard(ctx):
+    """Run the interactive onboarding flow."""
+    cfg = ctx.obj["config"]
+    oracle = OracleAgent(config=cfg)
+    flow = OnboardingFlow(oracle, keeper_url=cfg.keeper_url)
+    result = flow.run(interactive=True)
+    if result.get("success"):
+        console.print("\n[bold green]Oracle onboarded![/]")
 
 
 if __name__ == "__main__":

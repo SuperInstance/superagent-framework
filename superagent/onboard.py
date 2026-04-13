@@ -1,300 +1,166 @@
 """
-Onboarding System
-==================
+superagent.onboard — Onboarding flow for new agents.
 
-The onboarding flow connects a new agent to the Keeper, registers it,
-gets its secrets proxied, and joins the fleet.
+Connects an agent to the Keeper, registers it, initializes a workshop,
+and activates it on the fleet. Uses the TUI for interactive prompts
+or can run non-interactively from config.
 
 Flow:
-1. Display welcome banner
-2. Collect agent configuration (name, role, capabilities)
-3. Connect to Keeper (handshake protocol)
-4. Register with Keeper
-5. Initialize workshop from template
-6. Assign to bootcamp
-7. Activate the agent
+    1. Welcome banner
+    2. Agent configuration (name, role, capabilities)
+    3. Keeper handshake (register with secret proxy)
+    4. Workshop initialization from template
+    5. Bootcamp assignment
+    6. Activation
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import os
-import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 
 from superagent.core import (
     Agent,
     AgentConfig,
     AgentState,
-    get_logger,
-    setup_logging,
 )
-from superagent.tui import (
-    TUI,
-    ProgressDisplay,
-    StatusPanel,
-    show_banner,
-    HAS_RICH,
-)
-from superagent.workshop import Workshop, WorkshopTemplate
 
-
-# ──────────────────────────────────────────────
-# Handshake Protocol
-# ──────────────────────────────────────────────
-
-class KeeperHandshake:
-    """Handles the initial handshake between an agent and the Keeper.
-
-    Protocol:
-    1. Agent sends a REGISTER message with its identity
-    2. Keeper validates and responds with registration confirmation
-    3. Agent receives its assigned secrets proxy configuration
-    4. Both sides establish the communication channel
-    """
-
-    def __init__(self, agent: Agent):
-        self.agent = agent
-        self._logger = get_logger("onboard.handshake")
-
-    def perform(self) -> Dict[str, Any]:
-        """Execute the handshake protocol.
-
-        Returns:
-            Dict with handshake result ('success', 'message', 'config').
-        """
-        self._logger.info("Initiating handshake with Keeper at %s", self.agent.config.keeper_url)
-
-        # Try in-process first (for single-machine deployments)
-        from superagent.keeper import KeeperAgent
-        keeper = KeeperAgent.global_instance()
-
-        if keeper is not None:
-            return self._inproc_handshake(keeper)
-
-        # Fall back to HTTP
-        return self._http_handshake()
-
-    def _inproc_handshake(self, keeper: "KeeperAgent") -> Dict[str, Any]:
-        """Perform handshake with an in-process Keeper."""
-        identity = self.agent.identity()
-        result = keeper.register_agent(
-            name=identity["name"],
-            role=identity["role"],
-            instance_id=identity["instance_id"],
-            capabilities=identity.get("capabilities", []),
-        )
-
-        if result.get("status") == "registered":
-            available_secrets = keeper.list_secrets_for_agent(identity["name"])
-            return {
-                "success": True,
-                "message": "Handshake successful (in-process)",
-                "agent": result.get("agent"),
-                "available_secrets": available_secrets,
-            }
-        return {
-            "success": False,
-            "message": f"Registration failed: {result}",
-        }
-
-    def _http_handshake(self) -> Dict[str, Any]:
-        """Perform handshake via HTTP with a remote Keeper."""
-        try:
-            import urllib.request
-            import urllib.error
-
-            identity = self.agent.identity()
-            payload = json.dumps({
-                "name": identity["name"],
-                "role": identity["role"],
-                "instance_id": identity["instance_id"],
-                "capabilities": identity.get("capabilities", []),
-            }).encode("utf-8")
-
-            req = urllib.request.Request(
-                f"{self.agent.config.keeper_url}/api/agents/register",
-                data=payload,
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                result = json.loads(resp.read().decode("utf-8"))
-                return {
-                    "success": result.get("status") == "registered",
-                    "message": "Handshake successful (HTTP)",
-                    "agent": result.get("agent"),
-                }
-        except Exception as exc:
-            self._logger.error("HTTP handshake failed: %s", exc)
-            return {
-                "success": False,
-                "message": f"Cannot reach Keeper: {exc}",
-            }
-
-
-# ──────────────────────────────────────────────
-# Onboarding Flow
-# ──────────────────────────────────────────────
 
 class OnboardingFlow:
-    """Interactive onboarding flow for new agents.
+    """
+    Interactive onboarding for new agents.
 
-    Guides the user through:
-    1. Agent identification
-    2. Keeper connection
-    3. Workshop initialization
-    4. Bootcamp assignment
-    5. Fleet activation
+    Usage:
+        agent = MyAgent()
+        flow = OnboardingFlow(agent)
+        result = flow.run(interactive=True)
     """
 
-    def __init__(self, agent: Agent):
+    def __init__(self, agent: Agent, keeper_url: Optional[str] = None):
         self.agent = agent
-        self._tui = TUI()
-        self._progress = ProgressDisplay(self._tui)
-        self._status = StatusPanel(self._tui)
-        self._logger = get_logger("onboard.flow")
+        self._override_keeper = keeper_url
+        self._logger = logging.getLogger("onboard")
 
     def run(self, interactive: bool = True) -> Dict[str, Any]:
-        """Execute the full onboarding flow.
-
-        Args:
-            interactive: If True, prompt for user input. If False,
-                        use config values only.
-
-        Returns:
-            Dict with onboarding results.
         """
-        results: Dict[str, Any] = {"steps": []}
+        Execute the full onboarding flow.
 
-        # Step 0: Welcome
-        show_banner(self._tui, version="0.1.0")
-        self._tui.print("")
-        self._tui.print_panel(
-            "Onboarding",
-            "Welcome to the SuperInstance Agent Framework.\n"
-            "This wizard will help you set up your agent and connect to the fleet.",
-        )
-        results["steps"].append({"step": "welcome", "status": "ok"})
+        Returns dict with 'success', 'steps', and per-step results.
+        """
+        results: Dict[str, Any] = {"steps": [], "success": False}
+        self._print_banner()
 
-        # Step 1: Agent Configuration
+        # Step 1: Configure
+        self._print_step("Step 1: Agent Configuration")
         if interactive:
-            self._configure_agent_interactive()
+            self._configure_interactive()
         else:
-            self._configure_agent_from_config()
-        results["steps"].append({"step": "configure", "status": "ok", "name": self.agent.config.name})
+            self._configure_from_defaults()
+        results["steps"].append({"step": "configure", "status": "ok",
+                                 "name": self.agent.name})
 
-        # Step 2: Keeper Connection
-        self._tui.print("")
-        self._tui.print_info("Step 2: Connecting to Keeper...")
-        handshake_result = self._connect_to_keeper()
-        if not handshake_result.get("success"):
-            self._tui.print_warning(
-                f"Keeper connection failed: {handshake_result.get('message')}\n"
-                "You can continue without the Keeper and connect later."
-            )
+        # Step 2: Connect to Keeper
+        self._print_step("Step 2: Keeper Connection")
+        keeper_ok = self._connect_keeper()
+        results["steps"].append({"step": "keeper", "status": "ok" if keeper_ok else "standalone"})
+        if keeper_ok:
+            print("  ✓ Connected to Keeper")
         else:
-            self._tui.print_success(f"Connected to Keeper ({handshake_result.get('message', '')})")
-        results["steps"].append({"step": "keeper", **handshake_result})
+            print("  ⚠ Keeper not reachable — running in standalone mode")
 
-        # Step 3: Workshop Initialization
-        self._tui.print("")
-        self._tui.print_info("Step 3: Initializing workshop...")
-        workshop_result = self._initialize_workshop(interactive)
-        if workshop_result.get("success"):
-            self._tui.print_success(f"Workshop initialized at {self.agent.config.repo_path}")
+        # Step 3: Initialize workshop
+        self._print_step("Step 3: Workshop Initialization")
+        ws_ok = self._init_workshop()
+        results["steps"].append({"step": "workshop", "status": "ok" if ws_ok else "skipped"})
+        if ws_ok:
+            print(f"  ✓ Workshop at {self.agent.config.repo_path}")
         else:
-            self._tui.print_warning(f"Workshop init skipped: {workshop_result.get('message', '')}")
-        results["steps"].append({"step": "workshop", **workshop_result})
+            print("  ⚠ Workshop init skipped")
 
-        # Step 4: Summary
-        self._show_summary(results)
+        # Step 4: Save config
+        self._print_step("Step 4: Saving Configuration")
+        config_path = os.path.join(self.agent.config.repo_path, ".superagent", "agent.toml")
+        self.agent.config.save(config_path)
+        print(f"  ✓ Config saved to {config_path}")
+        results["steps"].append({"step": "config_save", "status": "ok"})
 
-        self._tui.print_success("Onboarding complete!")
+        # Step 5: Activate
+        self._print_step("Step 5: Activation")
+        self.agent.activate()
+        results["steps"].append({"step": "activate", "status": "ok"})
+        print(f"  ✓ Agent '{self.agent.name}' is now ACTIVE")
+
+        # Summary
+        self._print_summary(results)
+        results["success"] = True
         return results
 
-    def _configure_agent_interactive(self) -> None:
-        """Configure the agent through interactive prompts."""
-        self._tui.print("")
-        self._tui.print_info("Step 1: Agent Configuration")
+    # -- Steps -----------------------------------------------------------------
 
-        # Agent name
-        current_name = self.agent.config.name
-        name = self._tui.prompt("Agent name", default=current_name or "my-agent")
+    def _configure_interactive(self) -> None:
+        """Collect configuration from interactive prompts."""
+        name = input(f"  Agent name [{self.agent.name}]: ").strip() or self.agent.name
+        role = input(f"  Role [{self.agent.config.role}]: ").strip() or self.agent.config.role
+        caps = input(f"  Capabilities [{','.join(self.agent.config.capabilities) or 'general'}]: ").strip()
+        keeper = input(f"  Keeper URL [{self.agent.config.keeper_url}]: ").strip() or self.agent.config.keeper_url
+        workshop = input(f"  Workshop path [{self.agent.config.repo_path}]: ").strip() or self.agent.config.repo_path
+
+        self.agent.name = name
         self.agent.config.name = name
-
-        # Agent role
-        current_role = self.agent.config.role
-        role = self._tui.prompt("Agent role (e.g., researcher, builder, analyst)",
-                               default=current_role or "general")
         self.agent.config.role = role
+        self.agent.config.capabilities = [c.strip() for c in caps.split(",") if c.strip()]
+        self.agent.config.keeper_url = keeper
+        self.agent.config.repo_path = workshop
 
-        # Capabilities
-        caps_str = self._tui.prompt(
-            "Capabilities (comma-separated, e.g., research,python,git)",
-            default=", ".join(self.agent.config.capabilities) or "general",
-        )
-        self.agent.config.capabilities = [c.strip() for c in caps_str.split(",") if c.strip()]
-
-        # Keeper URL
-        keeper_url = self._tui.prompt("Keeper URL", default=self.agent.config.keeper_url)
-        self.agent.config.keeper_url = keeper_url
-
-        # Workshop path
-        repo_path = self._tui.prompt("Workshop path", default=self.agent.config.repo_path)
-        self.agent.config.repo_path = repo_path
-
-        self.agent.state = AgentState.UNINITIALIZED
-
-    def _configure_agent_from_config(self) -> None:
-        """Configure agent from existing config values."""
+    def _configure_from_defaults(self) -> None:
+        """Use config values as-is, filling defaults where empty."""
         if not self.agent.config.name:
-            self.agent.config.name = self.agent.__class__.__name__.lower().replace("agent", "-agent")
-        if not self.agent.config.role:
-            self.agent.config.role = "general"
-        self.agent.state = AgentState.UNINITIALIZED
+            self.agent.config.name = f"{self.agent.role}-{os.urandom(3).hex()}"
+        self.agent.name = self.agent.config.name
 
-    def _connect_to_keeper(self) -> Dict[str, Any]:
-        """Perform the Keeper handshake."""
-        handshake = KeeperHandshake(self.agent)
-        return handshake.perform()
+    def _connect_keeper(self) -> bool:
+        """Connect to the Keeper and register."""
+        url = self._override_keeper or self.agent.config.keeper_url
+        return self.agent.onboard(keeper_url=url)
 
-    def _initialize_workshop(self, interactive: bool = True) -> Dict[str, Any]:
-        """Initialize the workshop directory."""
-        repo_path = Path(self.agent.config.repo_path).resolve()
+    def _init_workshop(self) -> bool:
+        """Initialize the workshop from the template."""
+        from superagent.git_agent import GitAgent
 
-        if repo_path.exists():
-            # Check if already a workshop
-            if (repo_path / "TASKBOARD.md").exists():
-                return {"success": False, "message": "Workshop already exists"}
+        ws_path = Path(self.agent.config.repo_path)
+        if ws_path.exists() and (ws_path / "TASKBOARD.md").exists():
+            return False  # Already initialized
 
-            if interactive:
-                if not self._tui.confirm(f"Directory {repo_path} exists. Use it as workshop?", default=True):
-                    return {"success": False, "message": "User declined"}
+        ga = GitAgent(config=self.agent.config, owner=self.agent.name)
+        ga.init_workshop(name=self.agent.name, owner=self.agent.name)
+        return True
 
-        template = "default"
-        if interactive:
-            template = self._tui.prompt("Workshop template", default="default")
+    # -- Display ---------------------------------------------------------------
 
-        workshop = Workshop(str(repo_path))
-        success = workshop.initialize(template)
+    def _print_banner(self) -> None:
+        print()
+        print("  ╔═══════════════════════════════════════════════════╗")
+        print("  ║     SuperInstance Agent Framework — Onboarding    ║")
+        print("  ║                    v0.1.0                        ║")
+        print("  ╚═══════════════════════════════════════════════════╝")
+        print()
 
-        if success:
-            return {"success": True, "path": str(repo_path), "template": template}
-        return {"success": False, "message": "Failed to initialize workshop"}
+    def _print_step(self, text: str) -> None:
+        print()
+        print(f"  ▸ {text}")
+        print()
 
-    def _show_summary(self, results: Dict[str, Any]) -> None:
-        """Display onboarding summary."""
-        self._tui.print("")
-        content = (
-            f"[bold]Agent:[/] {self.agent.config.name}\n"
-            f"[bold]Role:[/] {self.agent.config.role}\n"
-            f"[bold]Capabilities:[/] {', '.join(self.agent.config.capabilities)}\n"
-            f"[bold]Keeper:[/] {self.agent.config.keeper_url}\n"
-            f"[bold]Workshop:[/] {self.agent.config.repo_path}\n"
-            f"[bold]Instance ID:[/] {self.agent.instance_id}\n"
-        )
-        self._tui.print_panel("Onboarding Summary", content, style="green")
+    def _print_summary(self, results: Dict[str, Any]) -> None:
+        print()
+        print("  ── Onboarding Summary ──")
+        print(f"  Agent:       {self.agent.name}")
+        print(f"  Role:        {self.agent.config.role}")
+        print(f"  Capabilities: {', '.join(self.agent.config.capabilities)}")
+        print(f"  Keeper:      {self.agent.config.keeper_url}")
+        print(f"  Workshop:    {self.agent.config.repo_path}")
+        print(f"  State:       {self.agent.state.value}")
+        print()
