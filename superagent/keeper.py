@@ -172,14 +172,17 @@ class SecretStore:
             self._save()
 
     def get(self, key: str) -> Optional[str]:
-        """Retrieve and decrypt a secret."""
+        """Retrieve and decrypt a secret. Returns None on any error."""
         with self._lock:
             entry = self._secrets.get(key)
             if not entry:
                 return None
-            data = entry.value_encrypted
-            salt, nonce, ct = data[:16], data[16:28], data[28:]
-            return self._decrypt(salt, nonce, ct)
+            try:
+                data = entry.value_encrypted
+                salt, nonce, ct = data[:16], data[16:28], data[28:]
+                return self._decrypt(salt, nonce, ct)
+            except Exception:
+                return None  # Wrong password or corrupted data
 
     def list_keys(self) -> List[str]:
         """List all secret keys (values not returned)."""

@@ -59,7 +59,7 @@ WORKSHOP_TREE = {
     "tools/README.md": "# Tools\n\nWorkshop tools — scripts, interpreters, "
                        "and compilers. Add your tools here and register them "
                        "in `tools/manifest.json`.",
-    "tools/manifest.json": '{"tools": [], "interpreters": [], "compilers": []}',
+    "tools/manifest.json": '{{"tools": [], "interpreters": [], "compilers": []}}',
     "recipes/README.md": "# Recipes\n\nSaved command sequences. Each recipe is "
                          "a reusable command or script for a recurring task.\n\n"
                          "## Format\nEach recipe is a markdown file with:\n"
