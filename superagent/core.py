@@ -90,11 +90,11 @@ class AgentConfig:
     @classmethod
     def from_toml(cls, path: str) -> "AgentConfig":
         """Load config from a TOML file."""
-        import toml
+        import tomllib
         p = Path(path)
         if not p.exists():
             return cls()
-        data = toml.loads(p.read_text())
+        data = tomllib.loads(p.read_text())
         agent = data.get("agent", {})
         keeper = data.get("keeper", {})
         workshop = data.get("workshop", {})
@@ -111,7 +111,22 @@ class AgentConfig:
 
     def save(self, path: str) -> None:
         """Write config to a TOML file."""
-        import toml
+        def _toml_dumps(obj, _prefix=""):
+            parts = []
+            for k, v in obj.items():
+                if isinstance(v, dict):
+                    sec = f"{_prefix}.{k}" if _prefix else k
+                    parts.append(f"\n[{sec}]\n")
+                    parts.append(_toml_dumps(v, sec))
+                elif isinstance(v, list):
+                    parts.append(f"{k} = {json.dumps(v)}\n")
+                elif isinstance(v, str):
+                    parts.append(f'{k} = "{v}"\n')
+                elif isinstance(v, bool):
+                    parts.append(f"{k} = {str(v).lower()}\n")
+                else:
+                    parts.append(f"{k} = {v}\n")
+            return "".join(parts)
         data = {
             "agent": {
                 "name": self.name,
@@ -131,8 +146,7 @@ class AgentConfig:
             },
         }
         Path(path).parent.mkdir(parents=True, exist_ok=True)
-        Path(path).write_text(toml.dumps(data))
-
+        Path(path).write_text(_toml_dumps(data))
 
 @dataclass
 class AgentMessage:
